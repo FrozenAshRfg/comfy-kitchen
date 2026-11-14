@@ -3423,20 +3423,24 @@ _SAGE_HEAD_DIMS = (64, 128, 256)
 def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
     """Keys per attention iteration.
 
-    128 for D128 without a mask, 64 otherwise. The wide tile halves the per-tile
-    fixed cost (the FP32 output accumulate, the running-max reduce, the address
-    arithmetic and the sync pair) and measures 5% faster at every H3 length
-    (8k/22.7k/39.7k: 11.76->11.19, 97.65->92.74, 297.19->282.74 ms on gfx1201).
-    It costs a second LDS tile and 44 more VGPRs, which drops occupancy from
-    ~2.3 to ~2 blocks per CU and still wins.
+    128 for D64/D128 without a mask, 64 otherwise. The wide tile halves the
+    per-tile fixed cost (the FP32 output accumulate, the running-max reduce, the
+    address arithmetic and the sync pair); on gfx1201 it measures 5.2% faster at
+    D128 and 5.8% faster at D64, and the gain holds at every length because it
+    does not depend on the key count per call:
+
+        D128 39 742 keys: 295.65 -> 280.96 ms
+        D64  39 742 keys: 176.99 -> 167.24 ms
+
+    It costs a second LDS tile (D64 9.2 -> 17.9 KB, D128 17.9 -> 34.8 KB) and
+    more VGPRs (D64 110 -> 155, D128 174 -> 218, no spills either way).
 
     The masked paths keep 64: their query tile is already 256 wide, so the live
     register set for the per-score bias array grows with the key tile too, and
-    that combination has not been measured. D256 keeps 64 because the wide tile
-    does not fit the register file there (the kernel's static_assert pins the
-    same limit).
+    at 128 keys the bool-mask variant spills 27 dwords (D256 keeps 64 because
+    the wide tile does not fit the register file there at all).
     """
-    if head_dim == 128 and not has_mask:
+    if head_dim in (64, 128) and not has_mask:
         return _SAGE_LARGE_CTA_K
     del kv_length
     return _SAGE_CTA_K

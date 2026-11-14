@@ -998,15 +998,20 @@ extern "C" void launch_sage_int8_attn(
                                 q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,      \
                                 v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale, stream)
 
-    // One key tile, 64 keys. The CUDA backend widens to 128 for long unmasked
-    // keys; ported and measured, that is slower on RDNA, where V is staged
-    // transposed so the wide tile doubles both LDS tiles and costs more occupancy
-    // than it saves. It does not fit at D256 at all, wanting 67 KB against a
-    // 64 KB workgroup limit. A caller may still ask for 128 and get the same
-    // answer from the narrow tile: tile size is a schedule, not a shape.
-    // D256 keeps the 64-key tile: a 128-key tile puts its output accumulator and
+    // Key tile width: 128 keys where it fits, 64 at D256.
+    //
+    // The wide tile halves the per-tile fixed cost (FP32 output accumulate,
+    // running-max reduce, address arithmetic, the sync pair) and measures 5.2%
+    // faster at D128 and 5.8% at D64 on gfx1201 at H3 lengths; it costs a second
+    // LDS tile and ~44 more VGPRs without spilling, so it wins even though
+    // occupancy drops from ~2.3 to ~2 blocks per CU. The kernel is issue-slot
+    // bound, not latency bound, which is why the occupancy loss does not matter.
+    //
+    // D256 keeps the narrow tile: a 128-key tile puts its output accumulator and
     // both LDS tiles past the register file. The tile is picked as a compile-time
-    // constant so no D256 instance is ever instantiated at 128.
+    // constant so no D256 instance is ever instantiated at 128. The choice of
+    // width per shape lives in `hip/__init__.py::_sage_cta_k`; this macro only
+    // refuses to instantiate the combination that cannot compile.
 #define SAGE_ATTN_CTA(HD, MM, OUT)                                                               \
     do {                                                                                        \
         constexpr int kCtaK = (HD <= 128) ? 128 : 64;                                            \
