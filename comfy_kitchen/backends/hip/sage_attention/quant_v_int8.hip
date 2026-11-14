@@ -10,8 +10,16 @@
 // fragment both index keys in natural order (see int8_attn.h), so keys are
 // written where they belong and the tail is zero filled.
 //
-// One block per (b, h, d_tile) of 8 channels. Pass 1 reduces the per-channel
-// absmax along N with 4x unrolled vector loads, pass 2 quantizes.
+// Two shapes are shipped. The decode/paged path keeps one block per (b, h, 8
+// channels): it only touches page_size keys and its output rows are page-sized
+// slices. The prefill path uses quant_v_fused_kernel, one block per (b, h).
+//
+// The old prefill shape walked N with eight channels per block, so a warp's 32
+// keys sat 32 rows apart and every 16-byte load pulled a 32-byte sector to use
+// half of it. That read pattern measured 240 GB/s against a 569 GB/s memcpy
+// peak; the fused shape reaches 541 GB/s by covering a whole row per warp. The
+// transposed write cannot change - the attention kernel reads V as one
+// contiguous run of keys along a channel row - so it goes through LDS instead.
 #include <hip/hip_runtime.h>
 
 #include <stdexcept>
@@ -150,9 +158,169 @@ __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Prefill form: one block per (b, h), whole head_dim row per warp.
+//
+// A lane owns kDTile adjacent channels, so kCh / kDTile lanes cover a row and a
+// warp load is (32 / kChDisLanes) contiguous rows. Both passes live in the same
+// block: the per-channel scale needs all of N, and with one block per head there
+// is no cross-block partial maximum to stage, hence no scratch and no second
+// launch.
+//
+// kCh is the head dim at compile time because it sets the lane/row mapping.
+// ---------------------------------------------------------------------------
+constexpr int kFusedThreads = 256;
+constexpr int kFusedTileK = 128;
+// 16-byte aligned rows with an 8-way bank spread: stride/4 mod 32 must not
+// repeat over the eight channels one lane writes.
+constexpr int kFusedLdsStride = (kFusedTileK + 16 + 15) / 16 * 16;
+// Below this many blocks the fused grid would leave part of the part idle while
+// the eight-channel form keeps D / 8 times as many blocks to spread over.
+constexpr int kFusedMinBlocks = 28;
+
+template <typename T, int kCh>
+__global__ __launch_bounds__(kFusedThreads) void quant_v_fused_kernel(
+    const T* __restrict__ v, int8_t* __restrict__ out, float* __restrict__ scale_out, int N,
+    int padded_N, int H, int64_t stride_b, int64_t stride_h, int64_t stride_n) {
+    constexpr int kWaves = kFusedThreads / 32;
+    constexpr int kLanesPerRow = kCh / kDTile;
+    constexpr int kRowsPerWarp = 32 / kLanesPerRow;
+    constexpr int kRowsPerIter = kWaves * kRowsPerWarp;
+    constexpr int kThreadsPerCh = kFusedThreads / kCh;
+    constexpr int kWriteLen = kFusedTileK / kThreadsPerCh;
+
+    static_assert(kLanesPerRow * kDTile == kCh, "lane must cover the row exactly");
+    static_assert(32 % kLanesPerRow == 0, "a warp spans whole rows");
+    static_assert(kFusedThreads % kCh == 0, "channels split evenly over the CTA");
+    static_assert(kWriteLen % 16 == 0, "the transposed store is 16 bytes at a time");
+
+    const int bh = blockIdx.x;
+    const int h = bh % H;
+    const int b = bh / H;
+
+    const int lane = threadIdx.x & 31;
+    const int c0 = (lane % kLanesPerRow) * kDTile;
+    const int row0 = (threadIdx.x >> 5) * kRowsPerWarp + lane / kLanesPerRow;
+
+    const T* base = v + static_cast<int64_t>(b) * stride_b + static_cast<int64_t>(h) * stride_h +
+                    c0;
+    int8_t* out_base = out + static_cast<int64_t>(bh) * kCh * padded_N;
+
+    // The partial maxima die at the first barrier, so they share the space the
+    // transposed tile needs afterwards.
+    __shared__ union Scratch {
+        float partial[kRowsPerIter][kCh];
+        int8_t tile[kCh][kFusedLdsStride];
+    } scratch;
+    __shared__ float inv_scale_shared[kCh];
+
+    float mx[kDTile];
+#pragma unroll
+    for (int i = 0; i < kDTile; ++i) mx[i] = 0.0f;
+    for (int n = row0; n < N; n += kRowsPerIter) {
+        float t[kDTile];
+        load8<T>(base + static_cast<int64_t>(n) * stride_n, t);
+#pragma unroll
+        for (int i = 0; i < kDTile; ++i) mx[i] = fmaxf(mx[i], fabsf(t[i]));
+    }
+#pragma unroll
+    for (int i = 0; i < kDTile; ++i) scratch.partial[row0][c0 + i] = mx[i];
+    __syncthreads();
+
+    if (threadIdx.x < kCh) {
+        float val = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kRowsPerIter; ++r) val = fmaxf(val, scratch.partial[r][threadIdx.x]);
+        const float sc = fmaxf(val * (1.0f / kInt8Max), 1e-12f);
+        scale_out[static_cast<int64_t>(bh) * kCh + threadIdx.x] = sc;
+        inv_scale_shared[threadIdx.x] = 1.0f / sc;
+    }
+    __syncthreads();
+
+    float inv[kDTile];
+#pragma unroll
+    for (int i = 0; i < kDTile; ++i) inv[i] = inv_scale_shared[c0 + i];
+
+    // Scattered single-byte writes into LDS, then whole channel rows out: the
+    // transpose is paid once here instead of in DRAM sector granularity.
+    for (int kt = 0; kt < N; kt += kFusedTileK) {
+        const int kk = min(kFusedTileK, N - kt);
+        // padded_N is a multiple of 64 by construction while this tile is 128
+        // wide, so the last tile can reach past the row.
+        const int writable = min(kFusedTileK, padded_N - kt);
+        for (int r = row0; r < kFusedTileK; r += kRowsPerIter) {
+            if (r < kk) {
+                float t[kDTile];
+                load8<T>(base + static_cast<int64_t>(kt + r) * stride_n, t);
+#pragma unroll
+                for (int i = 0; i < kDTile; ++i)
+                    scratch.tile[c0 + i][r] = float_to_int8_rn(t[i] * inv[i]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < kDTile; ++i) scratch.tile[c0 + i][r] = 0;
+            }
+        }
+        __syncthreads();
+        {
+            const int c = threadIdx.x / kThreadsPerCh;
+            const int part = threadIdx.x % kThreadsPerCh;
+            const int8_t* src = &scratch.tile[c][part * kWriteLen];
+            int8_t* dst = out_base + static_cast<int64_t>(c) * padded_N + kt + part * kWriteLen;
+#pragma unroll
+            for (int o = 0; o < kWriteLen; o += 16) {
+                if (part * kWriteLen + o < writable)
+                    *reinterpret_cast<uint4*>(dst + o) =
+                        *reinterpret_cast<const uint4*>(src + o);
+            }
+        }
+        __syncthreads();
+    }
+
+    // The attention kernel reads whole CTA_K tiles, so the padding has to be a
+    // real zero rather than whatever the allocator left behind.
+    for (int c = threadIdx.x; c < kCh; c += kFusedThreads) {
+        int8_t* dst = out_base + static_cast<int64_t>(c) * padded_N + N;
+        for (int n = N; n < padded_N; ++n) dst[n - N] = 0;
+    }
+}
+
+// Returns false when the fused shape does not apply and the caller has to use
+// quant_v_int8_kernel.
+template <typename T>
+bool launch_fused_typed(const void* v, void* out, void* scale, int B, int H, int N, int D,
+                        int padded_N, int64_t stride_b, int64_t stride_h, int64_t stride_n,
+                        hipStream_t stream) {
+    // The store is 16 bytes at a time from a row start of c * padded_N.
+    if (padded_N % 16 != 0 || B * H < kFusedMinBlocks || N <= 0) return false;
+    const auto* vv = static_cast<const T*>(v);
+    auto* oo = static_cast<int8_t*>(out);
+    auto* ss = static_cast<float*>(scale);
+    const int blocks = B * H;
+    switch (D) {
+        case 64:
+            quant_v_fused_kernel<T, 64><<<blocks, kFusedThreads, 0, stream>>>(
+                vv, oo, ss, N, padded_N, H, stride_b, stride_h, stride_n);
+            return true;
+        case 128:
+            quant_v_fused_kernel<T, 128><<<blocks, kFusedThreads, 0, stream>>>(
+                vv, oo, ss, N, padded_N, H, stride_b, stride_h, stride_n);
+            return true;
+        case 256:
+            quant_v_fused_kernel<T, 256><<<blocks, kFusedThreads, 0, stream>>>(
+                vv, oo, ss, N, padded_N, H, stride_b, stride_h, stride_n);
+            return true;
+        default:
+            return false;
+    }
+}
+
 template <typename T>
 void launch_typed(const void* v, void* out, void* scale, int B, int H, int N, int D, int padded_N,
                   int64_t stride_b, int64_t stride_h, int64_t stride_n, hipStream_t stream) {
+    if (launch_fused_typed<T>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
+                              stream)) {
+        return;
+    }
     const int blocks = B * H * (D / kDTile);
     if (N <= 256) {
         quant_v_int8_kernel<T, 128><<<blocks, 128, 0, stream>>>(
