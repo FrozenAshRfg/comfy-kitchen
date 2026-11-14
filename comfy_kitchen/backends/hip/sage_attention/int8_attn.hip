@@ -294,6 +294,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     int64_t q_stride_b, int64_t q_stride_h, int64_t k_stride_b, int64_t k_stride_h,
     int64_t v_stride_b, int64_t v_stride_h, int64_t v_stride_d, int64_t o_stride_b,
     int64_t o_stride_h, int64_t o_stride_n, float sm_scale,
+    const void* q_fp16 = nullptr, int q_in_dtype_code = 0, int64_t q_fp16_stride_n = 0,
     const int64_t* length = nullptr, float* lse = nullptr, int pages = 0) {
 
     if constexpr (Paged) {
@@ -427,10 +428,91 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     // reloads Q from global, which beats spilling the accumulator.
     // Paged D256 decode also reloads Q, matching the CUDA decode path.
     constexpr bool kCacheQ = !Paged && DT * static_cast<int>(sizeof(typename MmaInt8::Frag)) / 4 <= 32;
+
+    // Fused Q: quantize the caller's floating-point Q here instead of in the
+    // separate pass, so no int8 Q ever crosses global memory (at H3 lengths that
+    // is 285 MB written plus 285 MB read). Two things fix the shape of this:
+    //
+    //  * the rotation spans a whole row, and a row is kQLanesPerRow lanes of
+    //    four adjacent channels - the opposite distribution from the A fragment,
+    //    where a lane holds eight channels of one row. The quantized rows are
+    //    parked in the space the key tile will use (both are kBlockQ rows of
+    //    kStrideK bytes, so it fits exactly at CTA_K = 128) and read back in the
+    //    fragment layout. run_iter opens with a barrier, which is what keeps the
+    //    first key tile from landing while the fragments are still being read.
+    //  * the arithmetic has to reproduce quant_q_int8.hip bit for bit, so it is a
+    //    copy of that kernel: same rotation, same wave reduction, same scale.
+    constexpr bool kCanFuseQ = !Paged && kMask == MaskMode::kNone && CTA_K == 128 && HD <= 128;
+    constexpr int kQLanesPerRow = HD == 64 ? 16 : 32;
+    constexpr int kQRowsPerPass = 32 / kQLanesPerRow;
+    constexpr int kQRotation = HD == 64 ? 64 : 128;
+    const bool fuse_q = kCanFuseQ && q_fp16 != nullptr;
+    __shared__ float smem_q_scale[kCanFuseQ ? S::kBlockQ : 1];
+
+    if constexpr (kCanFuseQ) {
+        if (q_fp16 != nullptr) {
+            // One row per pass: kQRowsPerPass rows share the wave, one row per
+            // kQLanesPerRow lanes, four adjacent channels per lane.
+            const int q_lane_in_row = lane % kQLanesPerRow;
+            const int q_row_in_pass = lane / kQLanesPerRow;
+            const int q_first_row = wave * S::kWarpQ;
+            auto quantize_rows = [&](auto element_tag) {
+                using InT = decltype(element_tag);
+                const InT* rows = static_cast<const InT*>(q_fp16) +
+                                  static_cast<int64_t>(batch) * q_stride_b +
+                                  static_cast<int64_t>(head) * q_stride_h;
+                // Four rows in flight: one eight-byte load per lane per row leaves
+                // the memory system nothing to overlap, and this prologue runs
+                // before the block has any other work to hide the latency behind.
+                constexpr int kQGroup = 4 * kQRowsPerPass;
+                constexpr int kQPending = 4;
+                static_assert(S::kWarpQ % kQGroup == 0, "query rows split into load groups");
+#pragma unroll
+                for (int base = 0; base < S::kWarpQ; base += kQGroup) {
+                    float vals[kQPending][4];
+#pragma unroll
+                    for (int p = 0; p < kQPending; ++p) {
+                        const int q_idx =
+                            block_q + q_first_row + base + p * kQRowsPerPass + q_row_in_pass;
+                        // A row past the end repeats the last one; its output is
+                        // never stored, exactly as the separate pass arranged.
+                        const int src = q_idx < qo_len ? q_idx : qo_len - 1;
+                        load4<InT>(rows + static_cast<int64_t>(src) * q_fp16_stride_n +
+                                       q_lane_in_row * 4, vals[p]);
+                    }
+#pragma unroll
+                    for (int p = 0; p < kQPending; ++p) {
+                        const int row = base + p * kQRowsPerPass + q_row_in_pass;
+                        convrot<kQRotation>(vals[p]);
+                        float mx = fmaxf(fmaxf(fabsf(vals[p][0]), fabsf(vals[p][1])),
+                                         fmaxf(fabsf(vals[p][2]), fabsf(vals[p][3])));
+                        mx = row_reduce_fmax<kQLanesPerRow>(mx);
+                        const float scale = mx / kInt8Max + 1e-7f;
+                        if (q_lane_in_row == 0) smem_q_scale[q_first_row + row] = scale;
+                        const float inv = 1.0f / scale;
+                        store4_i8(smem_k + (q_first_row + row) * kStrideK + q_lane_in_row * 4,
+                                  float_to_int8_rn(vals[p][0] * inv),
+                                  float_to_int8_rn(vals[p][1] * inv),
+                                  float_to_int8_rn(vals[p][2] * inv),
+                                  float_to_int8_rn(vals[p][3] * inv));
+                    }
+                }
+            };
+            if (q_in_dtype_code == 1) {
+                quantize_rows(__half{});
+            } else if (q_in_dtype_code == 2) {
+                quantize_rows(__bf16{});
+            } else {
+                quantize_rows(0.0f);
+            }
+        }
+    }
+
     typename MmaInt8::Frag q_frag[QT][kCacheQ ? DT : 1];
     const int8_t* q_rows[QT];
     float q_lane_scale[QT];
     int q_lane_idx[QT];
+    if (fuse_q) __syncthreads();
 #pragma unroll
     for (int fq = 0; fq < QT; ++fq) {
         // A row past the end reads a clamped one; its output is never stored and
@@ -438,6 +520,15 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
         const int q_idx = block_q + wave * S::kWarpQ + fq * 16 + r;
         q_lane_idx[fq] = q_idx;
         q_rows[fq] = q_head + static_cast<int64_t>(imin(q_idx, qo_len - 1)) * HD;
+        if (fuse_q) {
+            const int tile_row = wave * S::kWarpQ + fq * 16 + r;
+#pragma unroll
+            for (int dt = 0; dt < DT; ++dt) {
+                q_frag[fq][dt] = MmaInt8::load(smem_k, tile_row, dt * 16, kStrideK, lane);
+            }
+            q_lane_scale[fq] = smem_q_scale[tile_row];
+            continue;
+        }
         if constexpr (kCacheQ) {
 #pragma unroll
             for (int dt = 0; dt < DT; ++dt) {
@@ -907,14 +998,16 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
                 int qo_len_padded, int num_qo_heads, int k_groups_per_head, int num_kv_groups,
                 int64_t q_stride_b, int64_t q_stride_h, int64_t k_stride_b, int64_t k_stride_h,
                 int64_t v_stride_b, int64_t v_stride_h, int64_t v_stride_d, int64_t o_stride_b,
-                int64_t o_stride_h, int64_t o_stride_n, float sm_scale, hipStream_t stream) {
+                int64_t o_stride_h, int64_t o_stride_n, float sm_scale, const void* q_fp16,
+                int q_in_dtype_code, int64_t q_fp16_stride_n, hipStream_t stream) {
 
     const dim3 grid(div_ceil_host(qo_len, Shape<HD, kMask>::kBlockQ), num_qo_heads, batch);
     int8_attn_kernel<HD, CTA_K, kMask, OutT><<<grid, Shape<HD, kMask>::kThreads, 0, stream>>>(
         q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q,
         mask_stride_k, mask_dtype_code, qo_len, kv_len, qo_len_padded, k_groups_per_head,
         num_kv_groups, q_stride_b, q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,
-        v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale);
+        v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale, q_fp16, q_in_dtype_code,
+        q_fp16_stride_n);
 }
 
 }  // namespace
@@ -970,7 +1063,8 @@ extern "C" void launch_sage_int8_attn(
     int num_kv_heads, int head_dim, int k_groups_per_head, int64_t q_stride_b, int64_t q_stride_h,
     int64_t k_stride_b, int64_t k_stride_h, int64_t v_stride_b, int64_t v_stride_h,
     int64_t v_stride_d, int64_t o_stride_b, int64_t o_stride_h, int64_t o_stride_n,
-    float sm_scale, int output_dtype_code, hipStream_t stream) {
+    float sm_scale, int output_dtype_code, const void* q_fp16, int q_in_dtype_code,
+    int64_t q_fp16_stride_n, hipStream_t stream) {
 
     // Q, K and V are read as 16-byte fragments and O is stored 8 elements at a
     // time; every offset the kernel forms is a multiple of those widths, so the
@@ -996,7 +1090,9 @@ extern "C" void launch_sage_int8_attn(
                                 mask_dtype_code, batch, qo_len, kv_len, qo_len_padded,           \
                                 num_qo_heads, k_groups_per_head, num_kv_groups, q_stride_b,      \
                                 q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,      \
-                                v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale, stream)
+                                v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale,         \
+                                static_cast<const void*>(q_fp16), q_in_dtype_code,               \
+                                q_fp16_stride_n, stream)
 
     // Key tile width: 128 keys where it fits, 64 at D256.
     //
@@ -1123,7 +1219,7 @@ extern "C" void launch_int8_decode(
         q, k, v, static_cast<__bf16*>(partial), qs, ks, vs, nullptr, 0, 0, 0, 0, 0,
         rows, page_size, 64, page_size / 16, 1,
         0, rows * 256, 0, page_size * 256, 0, page_size * 256, page_size,
-        0, rows * 256, 256, 0.0625f, length, lse, pages);
+        0, rows * 256, 256, 0.0625f, nullptr, 0, 0, length, lse, pages);
     int8_decode_combine<<<batch * heads * rows, 256, 0, stream>>>(
         static_cast<const __bf16*>(partial), lse, length, static_cast<__bf16*>(out), out_lse,
         heads, rows, pages * kDecodeSplits, page_size / kDecodeSplits, seq);

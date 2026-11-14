@@ -453,17 +453,21 @@ void launch_typed(const void* q, void* q_int8, void* q_scale, const void* k, voi
     using Tile = RowTile<HD>;
     constexpr int kRowsPerBlock = kQuantWaves * Tile::kRowsPerWave * kRowIters;
 
-    const dim3 q_grid((Lq_padded + kRowsPerBlock - 1) / kRowsPerBlock, H_q, B);
-    if (mask.data != nullptr) {
-        const int count = q_grid.x * H_q * B +
-                          mask.batches * mask.heads * ((mask.q + 15) / 16) * ((mask.k + 63) / 64);
-        quant_q_mask_int8_kernel<T, HD, Rotation><<<count, kQuantWaves * 32, 0, stream>>>(
-            static_cast<const T*>(q), static_cast<int8_t*>(q_int8), static_cast<float*>(q_scale), Lq,
-            Lq_padded, H_q, q_stride_b, q_stride_h, q_stride_n, q_grid.x, B, mask);
-    } else {
-        quant_q_int8_kernel<T, HD, Rotation><<<q_grid, kQuantWaves * 32, 0, stream>>>(
-            static_cast<const T*>(q), static_cast<int8_t*>(q_int8), static_cast<float*>(q_scale), Lq,
-            Lq_padded, H_q, q_stride_b, q_stride_h, q_stride_n);
+    // A null q_int8 means the attention prologue quantizes Q instead, so only the
+    // K half of this pass runs.
+    if (q_int8 != nullptr) {
+        const dim3 q_grid((Lq_padded + kRowsPerBlock - 1) / kRowsPerBlock, H_q, B);
+        if (mask.data != nullptr) {
+            const int count = q_grid.x * H_q * B +
+                              mask.batches * mask.heads * ((mask.q + 15) / 16) * ((mask.k + 63) / 64);
+            quant_q_mask_int8_kernel<T, HD, Rotation><<<count, kQuantWaves * 32, 0, stream>>>(
+                static_cast<const T*>(q), static_cast<int8_t*>(q_int8), static_cast<float*>(q_scale), Lq,
+                Lq_padded, H_q, q_stride_b, q_stride_h, q_stride_n, q_grid.x, B, mask);
+        } else {
+            quant_q_int8_kernel<T, HD, Rotation><<<q_grid, kQuantWaves * 32, 0, stream>>>(
+                static_cast<const T*>(q), static_cast<int8_t*>(q_int8), static_cast<float*>(q_scale), Lq,
+                Lq_padded, H_q, q_stride_b, q_stride_h, q_stride_n);
+        }
     }
 
     const dim3 k_grid((groups_per_head + kKeyGroupsPerBlock - 1) / kKeyGroupsPerBlock, H_kv, B);
@@ -582,7 +586,7 @@ extern "C" void launch_sage_quant_qk_int8(const void* q, void* q_int8, void* q_s
     }
     // The int8 outputs are written four at a time through store4_i8, whose row
     // offsets are all multiples of four, so the base pointers carry the rest.
-    if (reinterpret_cast<uintptr_t>(q_int8) % 4 != 0 ||
+    if ((q_int8 != nullptr && reinterpret_cast<uintptr_t>(q_int8) % 4 != 0) ||
         reinterpret_cast<uintptr_t>(k_int8) % 4 != 0) {
         throw std::runtime_error(
             "sage int8 attention: quantized Q/K base pointers must be 4-byte aligned");

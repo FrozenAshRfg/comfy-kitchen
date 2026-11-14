@@ -119,7 +119,7 @@ void launch_sage_int8_attn(const void*, const void*, const void*, void*, const v
                            const void*, const void*, int64_t, int64_t, int64_t, int64_t, int, int,
                            int, int, int, int, int, int, int, int, int64_t, int64_t, int64_t,
                            int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                           float, int, hipStream_t);
+                           float, int, const void*, int, int64_t, hipStream_t);
 
 void launch_adaln_kernel(const void*, const void*, const void*, void*, int, int, int, int, float,
                          int, int, int, bool, hipStream_t);
@@ -1771,7 +1771,7 @@ static void sage_quantize(const nb::ndarray<>& q, const nb::ndarray<>& k, const 
                           const nb::ndarray<>& k_int8, const nb::ndarray<>& k_scale,
                           const nb::ndarray<>& v_int8, const nb::ndarray<>& v_scale,
                           const nb::ndarray<>& anchor_indices, int input_dtype_code, int cta_k,
-                          hipStream_t stream, const char* fn,
+                          hipStream_t stream, const char* fn, bool skip_q = false,
                           const SageDenseMask16* dense_mask = nullptr) {
     const int batch = static_cast<int>(q.shape(0));
     const int q_heads = static_cast<int>(q.shape(1));
@@ -1801,7 +1801,9 @@ static void sage_quantize(const nb::ndarray<>& q, const nb::ndarray<>& k, const 
     }
     require_len(anchor_indices, static_cast<int64_t>(batch) * kv_heads, fn, "anchor_indices");
 
-    launch_sage_quant_qk_int8(q.data(), q_int8.data(), q_scale.data(), k.data(), k_int8.data(),
+    // A null q_int8 tells the quantizer that the attention prologue owns Q.
+    launch_sage_quant_qk_int8(q.data(), skip_q ? nullptr : q_int8.data(), q_scale.data(),
+                              k.data(), k_int8.data(),
                               k_scale.data(), anchor_indices.data(), batch, q_heads, qo_len,
                               sage_padded_q(qo_len), kv_heads, kv_len, padded_k / kSageKeyGroup,
                               head_dim, q.stride(0), q.stride(1), q.stride(2), k.stride(0),
@@ -1952,7 +1954,8 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
                         const nb::ndarray<>& q_scale, const nb::ndarray<>& k_scale,
                         const nb::ndarray<>& v_scale, const OptArray& attn_mask, int batch,
                         int q_heads, int kv_heads, int qo_len, int kv_len, int head_dim,
-                        int cta_k, float sm_scale, int output_dtype_code, hipStream_t stream,
+                        int cta_k, float sm_scale, int output_dtype_code, const void* q_fp16,
+                        int q_in_dtype_code, int64_t q_fp16_stride_n, hipStream_t stream,
                         const char* fn) {
     if (output_dtype_code != 1 && output_dtype_code != 2) {
         throw std::runtime_error(std::string(fn) + ": output dtype must be float16 or bfloat16");
@@ -1992,7 +1995,7 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
         static_cast<int64_t>(kv_heads) * head_dim * padded_k,
         static_cast<int64_t>(head_dim) * padded_k, padded_k,
         static_cast<int64_t>(q_heads) * qo_len * head_dim, static_cast<int64_t>(qo_len) * head_dim,
-        head_dim, sm_scale, output_dtype_code, stream);
+        head_dim, sm_scale, output_dtype_code, q_fp16, q_in_dtype_code, q_fp16_stride_n, stream);
     check_hip_launch();
 }
 
@@ -2054,12 +2057,24 @@ void sage_sdpa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
         fused_mask = {static_cast<const uint16_t*>(ptr), static_cast<uint16_t*>(prepared.data()),
                       mask_batch, mask_heads, qo_len, kv_len, code, sb, sh, sq, sk};
     }
+    // Q does not have to make the round trip through int8 in global memory: the
+    // attention prologue rotates and quantizes it into the tile it already owns.
+    // That needs the prologue's tile to cover every row the kernel reads, the
+    // 128-key tile whose LDS space it borrows, no mask, and a rotation the
+    // prologue implements - the wide Hadamard. sage_rotation() answers the H4
+    // shortcut below 256 keys and 129 for D256, neither of which is here, so it
+    // is asked directly rather than re-deriving its thresholds.
+    const int rotation = sage_rotation(kv_len, head_dim);
+    const bool fuse_q = (rotation == 64 || rotation == 128) && qo_len >= 128 && cta_k == 128 &&
+                        attn_mask.has_value() == false && fused_mask.data == nullptr;
+
     sage_quantize(q, k, v, q_int8, q_scale, k_int8, k_scale, v_int8, v_scale, anchor_indices,
-                  input_dtype_code, cta_k, stream, kFn, &fused_mask);
+                  input_dtype_code, cta_k, stream, kFn, fuse_q, &fused_mask);
     check_hip_launch();
     sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, batch, q_heads,
-                kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code, stream,
-                kFn);
+                kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code,
+                fuse_q ? q.data() : nullptr, fuse_q ? input_dtype_code : 0,
+                fuse_q ? q.stride(2) : 0, stream, kFn);
 }
 
 // Quantization half of the split API. Deliberately the same launches with the
@@ -2120,9 +2135,10 @@ void sage_sdpa_prequantized(nb::ndarray<> q_int8, nb::ndarray<> k_int8, nb::ndar
                                  std::to_string(cta_k));
     }
 
+    // The split API never sees the floating-point Q, so it cannot fuse.
     sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, batch, q_heads,
-                kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code,
-                reinterpret_cast<hipStream_t>(stream_ptr), kFn);
+                kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code, nullptr,
+                0, 0, reinterpret_cast<hipStream_t>(stream_ptr), kFn);
 }
 
 // BF16 decode attention. Every extent below is derived from the operands rather
