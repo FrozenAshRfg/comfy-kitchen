@@ -3423,12 +3423,22 @@ _SAGE_HEAD_DIMS = (64, 128, 256)
 def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
     """Keys per attention iteration.
 
-    Always 64. The CUDA backend widens this to 128 for long unmasked keys; the
-    wide tile is implemented here too and measures slower on RDNA, where V is
-    staged transposed and the tile doubles both LDS allocations at once. Kept as
-    a function because the choice belongs with the buffer padding it decides.
+    128 for D128 without a mask, 64 otherwise. The wide tile halves the per-tile
+    fixed cost (the FP32 output accumulate, the running-max reduce, the address
+    arithmetic and the sync pair) and measures 5% faster at every H3 length
+    (8k/22.7k/39.7k: 11.76->11.19, 97.65->92.74, 297.19->282.74 ms on gfx1201).
+    It costs a second LDS tile and 44 more VGPRs, which drops occupancy from
+    ~2.3 to ~2 blocks per CU and still wins.
+
+    The masked paths keep 64: their query tile is already 256 wide, so the live
+    register set for the per-score bias array grows with the key tile too, and
+    that combination has not been measured. D256 keeps 64 because the wide tile
+    does not fit the register file there (the kernel's static_assert pins the
+    same limit).
     """
-    del head_dim, kv_length, has_mask
+    if head_dim == 128 and not has_mask:
+        return _SAGE_LARGE_CTA_K
+    del kv_length
     return _SAGE_CTA_K
 
 

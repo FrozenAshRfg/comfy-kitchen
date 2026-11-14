@@ -1004,8 +1004,18 @@ extern "C" void launch_sage_int8_attn(
     // than it saves. It does not fit at D256 at all, wanting 67 KB against a
     // 64 KB workgroup limit. A caller may still ask for 128 and get the same
     // answer from the narrow tile: tile size is a schedule, not a shape.
-    (void)cta_k;
-#define SAGE_ATTN_CTA(HD, MM, OUT) SAGE_ATTN_LAUNCH(HD, 64, MM, OUT)
+    // D256 keeps the 64-key tile: a 128-key tile puts its output accumulator and
+    // both LDS tiles past the register file. The tile is picked as a compile-time
+    // constant so no D256 instance is ever instantiated at 128.
+#define SAGE_ATTN_CTA(HD, MM, OUT)                                                               \
+    do {                                                                                        \
+        constexpr int kCtaK = (HD <= 128) ? 128 : 64;                                            \
+        if (cta_k == 128 && kCtaK == 128) {                                                      \
+            SAGE_ATTN_LAUNCH(HD, kCtaK, MM, OUT);                                                \
+        } else {                                                                                 \
+            SAGE_ATTN_LAUNCH(HD, 64, MM, OUT);                                                   \
+        }                                                                                        \
+    } while (0)
 
 #define SAGE_ATTN_OUT(HD, MM)                                                                    \
     do {                                                                                         \
