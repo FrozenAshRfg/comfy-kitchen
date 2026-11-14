@@ -294,7 +294,8 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     int64_t q_stride_b, int64_t q_stride_h, int64_t k_stride_b, int64_t k_stride_h,
     int64_t v_stride_b, int64_t v_stride_h, int64_t v_stride_d, int64_t o_stride_b,
     int64_t o_stride_h, int64_t o_stride_n, float sm_scale,
-    const void* q_fp16 = nullptr, int q_in_dtype_code = 0, int64_t q_fp16_stride_n = 0,
+    const void* q_fp16 = nullptr, int q_in_dtype_code = 0, int64_t q_fp16_stride_b = 0,
+    int64_t q_fp16_stride_h = 0, int64_t q_fp16_stride_n = 0,
     const int64_t* length = nullptr, float* lse = nullptr, int pages = 0) {
 
     if constexpr (Paged) {
@@ -442,6 +443,11 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     //    first key tile from landing while the fragments are still being read.
     //  * the arithmetic has to reproduce quant_q_int8.hip bit for bit, so it is a
     //    copy of that kernel: same rotation, same wave reduction, same scale.
+    //  * Q's own strides are passed in, not reused from the int8 ones above.
+    //    Callers reach this kernel with Q as a [B, L, H, D] view transposed to
+    //    [B, H, L, D], so the head step is D elements rather than L*D; the int8 Q
+    //    the separate pass writes is packed and contiguous, which is why its
+    //    strides cannot describe the floating-point tensor.
     constexpr bool kCanFuseQ = !Paged && kMask == MaskMode::kNone && CTA_K == 128 && HD <= 128;
     constexpr int kQLanesPerRow = HD == 64 ? 16 : 32;
     constexpr int kQRowsPerPass = 32 / kQLanesPerRow;
@@ -459,8 +465,8 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
             auto quantize_rows = [&](auto element_tag) {
                 using InT = decltype(element_tag);
                 const InT* rows = static_cast<const InT*>(q_fp16) +
-                                  static_cast<int64_t>(batch) * q_stride_b +
-                                  static_cast<int64_t>(head) * q_stride_h;
+                                  static_cast<int64_t>(batch) * q_fp16_stride_b +
+                                  static_cast<int64_t>(head) * q_fp16_stride_h;
                 // Four rows in flight: one eight-byte load per lane per row leaves
                 // the memory system nothing to overlap, and this prologue runs
                 // before the block has any other work to hide the latency behind.
@@ -999,7 +1005,8 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
                 int64_t q_stride_b, int64_t q_stride_h, int64_t k_stride_b, int64_t k_stride_h,
                 int64_t v_stride_b, int64_t v_stride_h, int64_t v_stride_d, int64_t o_stride_b,
                 int64_t o_stride_h, int64_t o_stride_n, float sm_scale, const void* q_fp16,
-                int q_in_dtype_code, int64_t q_fp16_stride_n, hipStream_t stream) {
+                int q_in_dtype_code, int64_t q_fp16_stride_b, int64_t q_fp16_stride_h,
+                int64_t q_fp16_stride_n, hipStream_t stream) {
 
     const dim3 grid(div_ceil_host(qo_len, Shape<HD, kMask>::kBlockQ), num_qo_heads, batch);
     int8_attn_kernel<HD, CTA_K, kMask, OutT><<<grid, Shape<HD, kMask>::kThreads, 0, stream>>>(
@@ -1007,7 +1014,7 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
         mask_stride_k, mask_dtype_code, qo_len, kv_len, qo_len_padded, k_groups_per_head,
         num_kv_groups, q_stride_b, q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,
         v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale, q_fp16, q_in_dtype_code,
-        q_fp16_stride_n);
+        q_fp16_stride_b, q_fp16_stride_h, q_fp16_stride_n);
 }
 
 }  // namespace
@@ -1064,7 +1071,8 @@ extern "C" void launch_sage_int8_attn(
     int64_t k_stride_b, int64_t k_stride_h, int64_t v_stride_b, int64_t v_stride_h,
     int64_t v_stride_d, int64_t o_stride_b, int64_t o_stride_h, int64_t o_stride_n,
     float sm_scale, int output_dtype_code, const void* q_fp16, int q_in_dtype_code,
-    int64_t q_fp16_stride_n, hipStream_t stream) {
+    int64_t q_fp16_stride_b, int64_t q_fp16_stride_h, int64_t q_fp16_stride_n,
+    hipStream_t stream) {
 
     // Q, K and V are read as 16-byte fragments and O is stored 8 elements at a
     // time; every offset the kernel forms is a multiple of those widths, so the
@@ -1092,7 +1100,7 @@ extern "C" void launch_sage_int8_attn(
                                 q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,      \
                                 v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale,         \
                                 static_cast<const void*>(q_fp16), q_in_dtype_code,               \
-                                q_fp16_stride_n, stream)
+                                q_fp16_stride_b, q_fp16_stride_h, q_fp16_stride_n, stream)
 
     // Key tile width: 128 keys where it fits, 64 at D256.
     //
@@ -1219,7 +1227,7 @@ extern "C" void launch_int8_decode(
         q, k, v, static_cast<__bf16*>(partial), qs, ks, vs, nullptr, 0, 0, 0, 0, 0,
         rows, page_size, 64, page_size / 16, 1,
         0, rows * 256, 0, page_size * 256, 0, page_size * 256, page_size,
-        0, rows * 256, 256, 0.0625f, nullptr, 0, 0, length, lse, pages);
+        0, rows * 256, 256, 0.0625f, nullptr, 0, 0, 0, 0, length, lse, pages);
     int8_decode_combine<<<batch * heads * rows, 256, 0, stream>>>(
         static_cast<const __bf16*>(partial), lse, length, static_cast<__bf16*>(out), out_lse,
         heads, rows, pages * kDecodeSplits, page_size / kDecodeSplits, seq);

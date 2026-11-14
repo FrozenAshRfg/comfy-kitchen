@@ -119,7 +119,7 @@ void launch_sage_int8_attn(const void*, const void*, const void*, void*, const v
                            const void*, const void*, int64_t, int64_t, int64_t, int64_t, int, int,
                            int, int, int, int, int, int, int, int, int64_t, int64_t, int64_t,
                            int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                           float, int, const void*, int, int64_t, hipStream_t);
+                           float, int, const void*, int, int64_t, int64_t, int64_t, hipStream_t);
 
 void launch_adaln_kernel(const void*, const void*, const void*, void*, int, int, int, int, float,
                          int, int, int, bool, hipStream_t);
@@ -1955,8 +1955,8 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
                         const nb::ndarray<>& v_scale, const OptArray& attn_mask, int batch,
                         int q_heads, int kv_heads, int qo_len, int kv_len, int head_dim,
                         int cta_k, float sm_scale, int output_dtype_code, const void* q_fp16,
-                        int q_in_dtype_code, int64_t q_fp16_stride_n, hipStream_t stream,
-                        const char* fn) {
+                        int q_in_dtype_code, int64_t q_fp16_stride_b, int64_t q_fp16_stride_h,
+                        int64_t q_fp16_stride_n, hipStream_t stream, const char* fn) {
     if (output_dtype_code != 1 && output_dtype_code != 2) {
         throw std::runtime_error(std::string(fn) + ": output dtype must be float16 or bfloat16");
     }
@@ -1995,7 +1995,8 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
         static_cast<int64_t>(kv_heads) * head_dim * padded_k,
         static_cast<int64_t>(head_dim) * padded_k, padded_k,
         static_cast<int64_t>(q_heads) * qo_len * head_dim, static_cast<int64_t>(qo_len) * head_dim,
-        head_dim, sm_scale, output_dtype_code, q_fp16, q_in_dtype_code, q_fp16_stride_n, stream);
+        head_dim, sm_scale, output_dtype_code, q_fp16, q_in_dtype_code, q_fp16_stride_b,
+        q_fp16_stride_h, q_fp16_stride_n, stream);
     check_hip_launch();
 }
 
@@ -2060,21 +2061,31 @@ void sage_sdpa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
     // Q does not have to make the round trip through int8 in global memory: the
     // attention prologue rotates and quantizes it into the tile it already owns.
     // That needs the prologue's tile to cover every row the kernel reads, the
-    // 128-key tile whose LDS space it borrows, no mask, and a rotation the
-    // prologue implements - the wide Hadamard. sage_rotation() answers the H4
-    // shortcut below 256 keys and 129 for D256, neither of which is here, so it
-    // is asked directly rather than re-deriving its thresholds.
+    // 128-key tile whose LDS space it borrows, no mask, a rotation the prologue
+    // implements - the wide Hadamard - and Q's channels packed four to a
+    // fragment. sage_rotation() answers the H4 shortcut below 256 keys and 129
+    // for D256, neither of which is here, so it is asked directly rather than
+    // re-deriving its thresholds.
     const int rotation = sage_rotation(kv_len, head_dim);
+    // The prologue loads four channels at a time (8 bytes through uint2 for the
+    // 16-bit types, 16 through float4 for fp32), so every offset it forms has to
+    // be a multiple of four elements. D and the lane offset already are; Q's
+    // strides have to be checked.
+    const int64_t q_sb = q.stride(0), q_sh = q.stride(1), q_sn = q.stride(2);
+    const bool q_packed4 =
+        q.stride(3) == 1 && q_sb % 4 == 0 && q_sh % 4 == 0 && q_sn % 4 == 0;
     const bool fuse_q = (rotation == 64 || rotation == 128) && qo_len >= 128 && cta_k == 128 &&
-                        attn_mask.has_value() == false && fused_mask.data == nullptr;
+                        attn_mask.has_value() == false && fused_mask.data == nullptr && q_packed4;
 
     sage_quantize(q, k, v, q_int8, q_scale, k_int8, k_scale, v_int8, v_scale, anchor_indices,
                   input_dtype_code, cta_k, stream, kFn, fuse_q, &fused_mask);
     check_hip_launch();
+    // Q's own strides, not the packed ones: callers hand this a
+    // [B, L, H, D] view transposed to [B, H, L, D], where the head step is D.
     sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, batch, q_heads,
                 kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code,
                 fuse_q ? q.data() : nullptr, fuse_q ? input_dtype_code : 0,
-                fuse_q ? q.stride(2) : 0, stream, kFn);
+                fuse_q ? q_sb : 0, fuse_q ? q_sh : 0, fuse_q ? q_sn : 0, stream, kFn);
 }
 
 // Quantization half of the split API. Deliberately the same launches with the
@@ -2138,7 +2149,7 @@ void sage_sdpa_prequantized(nb::ndarray<> q_int8, nb::ndarray<> k_int8, nb::ndar
     // The split API never sees the floating-point Q, so it cannot fuse.
     sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, batch, q_heads,
                 kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code, nullptr,
-                0, 0, reinterpret_cast<hipStream_t>(stream_ptr), kFn);
+                0, 0, 0, 0, reinterpret_cast<hipStream_t>(stream_ptr), kFn);
 }
 
 // BF16 decode attention. Every extent below is derived from the operands rather
