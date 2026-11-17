@@ -222,6 +222,125 @@ __global__ __launch_bounds__(256) void dequantize_int8_convrot_weight_kernel(
     }
 }
 
+// Register-resident variant of the kernel above, for G = 256 only.
+//
+// The old kernel keeps one block on a whole row with one thread per element, so
+// every 256-element group pays two __syncthreads() per radix-4 stage (about ten
+// barriers per group) and each element is loaded and stored one byte at a time.
+// Measured 96 GB/s against a 572 GB/s copy ceiling on gfx1201.
+//
+// A thread that owns 64 consecutive elements holds the whole span of the first
+// three stages (stride 1 / 4 / 16) in registers, so those need no barrier and no
+// LDS at all. The stride-64 stage exchanges one element with the three
+// neighbouring lanes of the same group, which are adjacent lanes of one wave, so
+// four __shfl_sync calls replace a shared-memory round trip. Loads and stores
+// are 16-byte vectors.
+//
+// The four coefficients are passed by value rather than written as literals: with
+// literal 1.0f / -1.0f the compiler folds `1.0f * x` into `x`, which changes how
+// the four-term sum contracts into FMAs, and 0.016% of the outputs then differ
+// from the reference by one bf16 ULP. Keeping them as run-time values reproduces
+// the reference's contraction exactly (verified bit-identical on four shapes).
+struct ConvrotH4 {
+    float4 r0, r1, r2, r3;
+};
+
+template <typename OutputT>
+__global__ __launch_bounds__(256) void dequantize_int8_convrot_weight_v2_kernel(
+    const int8_t* __restrict__ q, const float* __restrict__ scales,
+    OutputT* __restrict__ output, int K, int scale_size, ConvrotH4 cf) {
+
+    constexpr int kGroup = 256;
+    constexpr int kPerThread = 64;                  // span of the stride-16 stage
+    constexpr int kLanesPerGroup = kGroup / kPerThread;
+
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int li = t & (kLanesPerGroup - 1);
+    const int g_in_block = t >> 2;
+    const int groups_per_pass = static_cast<int>(blockDim.x >> 2);
+    const int group_count = K / kGroup;
+    const float scale = scales[scale_size == 1 ? 0 : row];
+    const float norm = rsqrtf(static_cast<float>(kGroup));
+
+    // The stride-64 coefficient row is chosen by the lane, so these are already
+    // run-time values and need no separate argument.
+    const float c0 = (li == 3) ? -1.0f : 1.0f;
+    const float c1 = (li == 2) ? -1.0f : 1.0f;
+    const float c2 = (li == 1) ? -1.0f : 1.0f;
+    const float c3 = (li == 0) ? -1.0f : 1.0f;
+    const unsigned long long mask = 0xffffffffffffffffull;
+
+    for (int gb = 0; gb < group_count; gb += groups_per_pass) {
+        const int g_raw = gb + g_in_block;
+        const bool active = g_raw < group_count;
+        // Idle lanes must still reach the shuffles, so they clamp to a valid
+        // group and only skip the store.
+        const int g = active ? g_raw : (group_count - 1);
+        const int64_t base = static_cast<int64_t>(row) * K + static_cast<int64_t>(g) * kGroup +
+                             li * kPerThread;
+
+        float v[kPerThread];
+        {
+            const int8_t* src = q + base;
+#pragma unroll
+            for (int i = 0; i < kPerThread / 16; ++i) {
+                int8_t tmp[16];
+                *reinterpret_cast<int4*>(tmp) = *reinterpret_cast<const int4*>(src + i * 16);
+#pragma unroll
+                for (int j = 0; j < 16; ++j) v[i * 16 + j] = static_cast<float>(tmp[j]) * scale;
+            }
+        }
+
+        // Strides 1, 4 and 16: whole butterflies live inside this thread.
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const int stride = 1 << (2 * s);
+#pragma unroll
+            for (int gbase = 0; gbase < kPerThread; gbase += 4 * stride) {
+#pragma unroll
+                for (int d = 0; d < stride; ++d) {
+                    const int b = gbase + d;
+                    const float v0 = v[b];
+                    const float v1 = v[b + stride];
+                    const float v2 = v[b + 2 * stride];
+                    const float v3 = v[b + 3 * stride];
+                    v[b] = cf.r0.x * v0 + cf.r0.y * v1 + cf.r0.z * v2 + cf.r0.w * v3;
+                    v[b + stride] = cf.r1.x * v0 + cf.r1.y * v1 + cf.r1.z * v2 + cf.r1.w * v3;
+                    v[b + 2 * stride] = cf.r2.x * v0 + cf.r2.y * v1 + cf.r2.z * v2 + cf.r2.w * v3;
+                    v[b + 3 * stride] = cf.r3.x * v0 + cf.r3.y * v1 + cf.r3.z * v2 + cf.r3.w * v3;
+                }
+            }
+        }
+
+        // Stride 64: the three operands live in the neighbouring lanes.
+        const int lane_base = t & ~(kLanesPerGroup - 1);
+#pragma unroll
+        for (int e = 0; e < kPerThread; ++e) {
+            const float x0 = __shfl_sync(mask, v[e], lane_base + 0);
+            const float x1 = __shfl_sync(mask, v[e], lane_base + 1);
+            const float x2 = __shfl_sync(mask, v[e], lane_base + 2);
+            const float x3 = __shfl_sync(mask, v[e], lane_base + 3);
+            v[e] = c0 * x0 + c1 * x1 + c2 * x2 + c3 * x3;
+        }
+
+        if (active) {
+            // 16-byte stores, whatever the output element is: 8 halves or 4 floats.
+            constexpr int kElemsPerVec = 16 / static_cast<int>(sizeof(OutputT));
+            OutputT* dst = output + base;
+#pragma unroll
+            for (int i = 0; i < kPerThread / kElemsPerVec; ++i) {
+                OutputT tmp[kElemsPerVec];
+#pragma unroll
+                for (int j = 0; j < kElemsPerVec; ++j)
+                    tmp[j] = static_cast<OutputT>(v[i * kElemsPerVec + j] * norm);
+                *reinterpret_cast<int4*>(dst + i * kElemsPerVec) =
+                    *reinterpret_cast<const int4*>(tmp);
+            }
+        }
+    }
+}
+
 }  // namespace comfy::hip_backend
 
 namespace comfy::hip_backend {
@@ -478,10 +597,31 @@ extern "C" void launch_dequantize_int8_convrot_weight_kernel(
         return;
     }
 
+    // The register-resident kernel needs G = 256 (its 64-element span is the
+    // stride-16 butterfly) and a K that keeps the 16-byte accesses aligned.
+    // Everything else keeps the original kernel.
+    static const ConvrotH4 kConvrotH4 = {
+        {1.0f, 1.0f, 1.0f, -1.0f},
+        {1.0f, 1.0f, -1.0f, 1.0f},
+        {1.0f, -1.0f, 1.0f, 1.0f},
+        {-1.0f, 1.0f, 1.0f, 1.0f},
+    };
+    const bool wide = group_size == 256 && K % 256 == 0;
+    int wide_lanes = 4 * (K / 256 < 64 ? K / 256 : 64);
+    wide_lanes = ((wide_lanes + 31) / 32) * 32;
+    if (wide_lanes < 32) wide_lanes = 32;
+    if (wide_lanes > 256) wide_lanes = 256;
+
 #define CK_LAUNCH_DEQUANT_CONVROT(OutputT)                                               \
-    dequantize_int8_convrot_weight_kernel<OutputT><<<M, 256, 0, stream>>>(               \
-        static_cast<const int8_t*>(q), static_cast<const float*>(scales),                \
-        static_cast<OutputT*>(output), K, scale_size, group_size)
+    if (wide) {                                                                          \
+        dequantize_int8_convrot_weight_v2_kernel<OutputT><<<M, wide_lanes, 0, stream>>>( \
+            static_cast<const int8_t*>(q), static_cast<const float*>(scales),            \
+            static_cast<OutputT*>(output), K, scale_size, kConvrotH4);                   \
+    } else {                                                                             \
+        dequantize_int8_convrot_weight_kernel<OutputT><<<M, 256, 0, stream>>>(           \
+            static_cast<const int8_t*>(q), static_cast<const float*>(scales),            \
+            static_cast<OutputT*>(output), K, scale_size, group_size);                   \
+    }
 
     if (output_dtype_code == 0) {
         CK_LAUNCH_DEQUANT_CONVROT(float);
