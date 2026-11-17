@@ -456,6 +456,115 @@ __global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_split_half_vec_ke
     }
 }
 
+// Partially-rotated rows (rot < head_dim): same vectorized loads and wave layout,
+// but the pair sits rot/2 columns away and the tail columns are only normalized.
+template <typename T, typename FType, int TPR>
+__global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_partial_vec_kernel(
+    const void* q, const void* k, const float* __restrict__ freqs,
+    const void* __restrict__ q_scale, const void* __restrict__ k_scale, T* q_out, T* k_out,
+    int64_t rows, int64_t dim1, int64_t dim2, int64_t fb, int64_t fd1, int64_t fd2,
+    int64_t sx_b, int64_t sx_d1, int64_t sx_d2, int64_t so_b, int64_t so_d1, int64_t so_d2,
+    int64_t sf_b, int64_t sf_d1, int64_t sf_d2, int s_code, int rot, float epsilon) {
+
+    constexpr int kHalf = TPR * 4;
+    const int lane = threadIdx.x % TPR;
+    const int64_t row =
+        static_cast<int64_t>(blockIdx.x) * (kRmsRopeVecThreads / TPR) + threadIdx.x / TPR;
+    if (row >= rows) return;  // a row's lanes are contiguous, so they leave together
+
+    const int64_t d2 = row % dim2;
+    const int64_t d1 = (row / dim2) % dim1;
+    const int64_t b = row / (dim2 * dim1);
+    // Partial rotation: pair each 4-column group with the one rot/2 further along
+    // and leave the tail columns (rot .. head_dim) unrotated. Each lane still holds
+    // two groups, so the head is covered exactly once.
+    const int groups = TPR * 2;
+    const int rot_groups = rot >> 2;
+    const int tail_lanes = TPR - rot_groups / 2;
+    int ga = lane, gb = lane + TPR;
+    bool rotated = true;
+    if (lane < TPR - tail_lanes) {
+        gb = lane + rot_groups / 2;
+    } else {
+        const int t = lane - (TPR - tail_lanes);
+        ga = rot_groups + 2 * t;
+        gb = ga + 1;
+        rotated = false;
+    }
+    const int64_t row_x = b * sx_b + d1 * sx_d1 + d2 * sx_d2;
+    const int64_t row_o = b * so_b + d1 * so_d1 + d2 * so_d2;
+    const int64_t xa = row_x + 4 * ga, xb = row_x + 4 * gb;
+    const int64_t oa = row_o + 4 * ga, ob = row_o + 4 * gb;
+    const bool has_k = k != nullptr;
+
+    float qa[4], qb[4], ka[4] = {}, kb[4] = {};
+    load4<T>(q, xa, qa);
+    load4<T>(q, xb, qb);
+    if (has_k) {
+        load4<T>(k, xa, ka);
+        load4<T>(k, xb, kb);
+    }
+
+    float sq_q = 0.0f, sq_k = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sq_q += qa[j] * qa[j] + qb[j] * qb[j];
+        sq_k += ka[j] * ka[j] + kb[j] * kb[j];
+    }
+#pragma unroll
+    for (int off = TPR / 2; off > 0; off >>= 1) {
+        sq_q += __shfl_xor(sq_q, off, TPR);
+        sq_k += __shfl_xor(sq_k, off, TPR);
+    }
+    constexpr float inv_d = 1.0f / static_cast<float>(TPR * 8);
+    const float rrms_q = rsqrtf(sq_q * inv_d + epsilon);
+    const float rrms_k = rsqrtf(sq_k * inv_d + epsilon);
+
+    // One (f00, f01, f10, f11) group per pair. Float tables read a float4; the
+    // 16-bit tables read the same four values packed as bf16/half, which is what
+    // the callers that build the table in the model dtype hand over.
+    const char* fbase = reinterpret_cast<const char*>(freqs) +
+        static_cast<int64_t>(sizeof(FType)) *
+            ((fb == 1 ? 0 : b) * sf_b + (fd1 == 1 ? 0 : d1) * sf_d1 +
+             (fd2 == 1 ? 0 : d2) * sf_d2 + 16 * ga);
+
+    float out_a[4], out_b[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int ia = 4 * ga + j, ib = 4 * gb + j;
+        const float na = round_to<T>(qa[j] * rrms_q * load_in(q_scale, ia, s_code));
+        const float nb = round_to<T>(qb[j] * rrms_q * load_in(q_scale, ib, s_code));
+        if (rotated) {
+            const float4 fr = load_freq4<FType>(fbase, j);
+            out_a[j] = rope_combine(fr.x, na, fr.y, nb, 0);
+            out_b[j] = rope_combine_b(fr.z, na, fr.w, nb, 0, true);
+        } else {
+            out_a[j] = na;   // tail columns are normalized, not rotated
+            out_b[j] = nb;
+        }
+    }
+    store4<T>(q_out, oa, out_a);
+    store4<T>(q_out, ob, out_b);
+    if (has_k) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ia = 4 * ga + j, ib = 4 * gb + j;
+            const float na = round_to<T>(ka[j] * rrms_k * load_in(k_scale, ia, s_code));
+            const float nb = round_to<T>(kb[j] * rrms_k * load_in(k_scale, ib, s_code));
+            if (rotated) {
+                const float4 fr = load_freq4<FType>(fbase, j);
+                out_a[j] = rope_combine(fr.x, na, fr.y, nb, 0);
+                out_b[j] = rope_combine_b(fr.z, na, fr.w, nb, 0, true);
+            } else {
+                out_a[j] = na;
+                out_b[j] = nb;
+            }
+        }
+        store4<T>(k_out, oa, out_a);
+        store4<T>(k_out, ob, out_b);
+    }
+}
+
 }  // namespace comfy::hip_backend
 
 extern "C" void launch_rms_rope_kernel(
@@ -493,7 +602,7 @@ extern "C" void launch_rms_rope_kernel(
         return p == nullptr || reinterpret_cast<uintptr_t>(p) % a == 0;
     };
     if ((x_code == 1 || x_code == 2) && (f_code == 0 || f_code == 1 || f_code == 2) &&
-        split_half && rot == head_dim &&
+        split_half && rot <= head_dim &&
         (head_dim == 64 || head_dim == 128 || head_dim == 256) && sx_d == 1 && so_d == 1 &&
         sf_d == 4 && sf_rot == 2 && sf_pair == 1 && stride_ok(batch, sx_b, 4) &&
         stride_ok(dim1, sx_d1, 4) && stride_ok(dim2, sx_d2, 4) && stride_ok(batch, so_b, 4) &&
@@ -501,13 +610,20 @@ extern "C" void launch_rms_rope_kernel(
         stride_ok(fd1, sf_d1, 4) && stride_ok(fd2, sf_d2, 4) && aligned(q, 8) && aligned(k, 8) &&
         aligned(q_out, 8) && aligned(k_out, 8) && aligned(freqs, 16)) {
 #define CK_RMS_ROPE_VEC(T, TPR)                                                                \
-    rms_rope_split_half_vec_kernel<T, FTYPE_SEL, TPR>                                                     \
+    (rot == head_dim ? rms_rope_split_half_vec_kernel<T, FTYPE_SEL, TPR>                       \
         <<<static_cast<unsigned int>((rows + kRmsRopeVecThreads / TPR - 1) /                   \
                                      (kRmsRopeVecThreads / TPR)),                              \
            kRmsRopeVecThreads, 0, stream>>>(                                                   \
             q, k, static_cast<const float*>(freqs), q_scale, k_scale, static_cast<T*>(q_out),  \
             static_cast<T*>(k_out), rows, dim1, dim2, fb, fd1, fd2, sx_b, sx_d1, sx_d2, so_b,  \
-            so_d1, so_d2, sf_b, sf_d1, sf_d2, s_code, epsilon)
+            so_d1, so_d2, sf_b, sf_d1, sf_d2, s_code, epsilon) :                     \
+     rms_rope_partial_vec_kernel<T, FTYPE_SEL, TPR>                                            \
+        <<<static_cast<unsigned int>((rows + kRmsRopeVecThreads / TPR - 1) /                   \
+                                     (kRmsRopeVecThreads / TPR)),                              \
+           kRmsRopeVecThreads, 0, stream>>>(                                                   \
+            q, k, static_cast<const float*>(freqs), q_scale, k_scale, static_cast<T*>(q_out),  \
+            static_cast<T*>(k_out), rows, dim1, dim2, fb, fd1, fd2, sx_b, sx_d1, sx_d2, so_b,  \
+            so_d1, so_d2, sf_b, sf_d1, sf_d2, s_code, static_cast<int>(rot), epsilon))
 #define CK_RMS_ROPE_VEC_HD(T)                                  \
     if (head_dim == 64) {                                      \
         CK_RMS_ROPE_VEC(T, 8);                                 \
