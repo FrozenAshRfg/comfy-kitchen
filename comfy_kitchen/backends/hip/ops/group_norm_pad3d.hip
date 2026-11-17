@@ -56,13 +56,15 @@ __forceinline__ __device__ int gn_reflect(int i, int n) {
 template <typename T>
 __global__ __launch_bounds__(kGnThreads) void gn_stats_partial_kernel(
     const T* __restrict__ x, float2* __restrict__ partial, int64_t rows, int C, int chunks, int W,
-    int64_t row_stride) {
-    const int cv = C / kGnVec;
-    const int rows_per_iter = blockDim.x / cv;
+    int64_t row_stride, int cvl) {
+    // blockIdx.z tiles the channel range so short frames still fill the GPU: one
+    // block per (chunk, frame) leaves only `chunks * frames` blocks, and a 1024-pixel
+    // frame gives chunks = 1.
+    const int rows_per_iter = blockDim.x / cvl;
     const int frame = blockIdx.y;
     const int chunk = blockIdx.x;
-    const int cvec = threadIdx.x % cv;
-    const int r0 = threadIdx.x / cv;
+    const int cvec = blockIdx.z * cvl + threadIdx.x % cvl;
+    const int r0 = threadIdx.x / cvl;
     const int64_t row_begin = static_cast<int64_t>(chunk) * kGnChunkRows;
     const int64_t row_end = row_begin + kGnChunkRows < rows ? row_begin + kGnChunkRows : rows;
     const T* base = x + static_cast<int64_t>(frame) * (rows / W) * row_stride + cvec * kGnVec;
@@ -100,8 +102,8 @@ __global__ __launch_bounds__(kGnThreads) void gn_stats_partial_kernel(
             float ts = 0.0f;
             float tss = 0.0f;
             for (int j = 0; j < rows_per_iter; ++j) {
-                ts += sh_s[j * cv + cvec][i];
-                tss += sh_ss[j * cv + cvec][i];
+                ts += sh_s[j * cvl + threadIdx.x % cvl][i];
+                tss += sh_ss[j * cvl + threadIdx.x % cvl][i];
             }
             dst[i] = make_float2(ts, tss);
         }
@@ -198,8 +200,20 @@ void gn_stats_typed(const T* x, float2* partial, float2* stats, int frames, int 
     const int64_t rows = static_cast<int64_t>(H) * W;
     const int chunks = static_cast<int>((rows + kGnChunkRows - 1) / kGnChunkRows);
     const int cv = C / kGnVec;
-    gn_stats_partial_kernel<T><<<dim3(chunks, frames), (kGnThreads / cv) * cv, 0, stream>>>(
-        x, partial, rows, C, chunks, W, row_stride);
+    // Enough blocks to fill 28 WGPs many times over; split channels only as far as
+    // the channel-vector count allows.
+    // Keep at least kGnMinCvec channel vectors per block: a warp spread over many
+    // rows with two vectors each loses coalescing, which costs more than the extra
+    // blocks buy (measured: T=4 fell 87 -> 60 GB/s at cvl = 2).
+    constexpr int kGnMinCvec = 8;
+    int c_tiles = 1;
+    while (c_tiles * 2 <= cv / kGnMinCvec &&
+           static_cast<long long>(chunks) * frames * c_tiles < 256) {
+        c_tiles *= 2;
+    }
+    const int cvl = cv / c_tiles;
+    gn_stats_partial_kernel<T><<<dim3(chunks, frames, c_tiles), (kGnThreads / cvl) * cvl, 0, stream>>>(
+        x, partial, rows, C, chunks, W, row_stride, cvl);
     gn_stats_finalize_kernel<<<frames, G, 0, stream>>>(
         partial, stats, C, G, chunks, static_cast<float>(rows * (C / G)), eps);
 }
