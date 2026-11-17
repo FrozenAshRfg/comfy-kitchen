@@ -322,6 +322,30 @@ inline bool use_rms_rope_wave32_schedule() {
 // stores them, and stores no others.
 constexpr int kRmsRopeVecThreads = 256;
 
+
+// Read one (f00, f01, f10, f11) group of the rotation table. 16-bit tables keep
+// the same value sequence the wave32 path reads, so switching paths does not
+// change what the rotation multiplies.
+template <typename FType>
+__forceinline__ __device__ float4 load_freq4(const char* base, int j) {
+    const char* p = base + static_cast<int64_t>(sizeof(FType)) * 4 * j;
+    if constexpr (std::is_same_v<FType, float>) {
+        return *reinterpret_cast<const float4*>(p);
+    } else {
+        FType e[4];
+        __builtin_memcpy(e, p, sizeof(e));
+        float4 r;
+        if constexpr (std::is_same_v<FType, __half>) {
+            r.x = __half2float(e[0]); r.y = __half2float(e[1]);
+            r.z = __half2float(e[2]); r.w = __half2float(e[3]);
+        } else {
+            r.x = static_cast<float>(e[0]); r.y = static_cast<float>(e[1]);
+            r.z = static_cast<float>(e[2]); r.w = static_cast<float>(e[3]);
+        }
+        return r;
+    }
+}
+
 template <typename T>
 __forceinline__ __device__ void load4(const void* p, int64_t i, float (&o)[4]) {
     const uint2 pack = *reinterpret_cast<const uint2*>(static_cast<const T*>(p) + i);
@@ -353,7 +377,7 @@ __forceinline__ __device__ void store4(T* p, int64_t i, const float (&v)[4]) {
     *reinterpret_cast<uint2*>(p + i) = pack;
 }
 
-template <typename T, int TPR>
+template <typename T, typename FType, int TPR>
 __global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_split_half_vec_kernel(
     const void* q, const void* k, const float* __restrict__ freqs,
     const void* __restrict__ q_scale, const void* __restrict__ k_scale, T* q_out, T* k_out,
@@ -397,15 +421,18 @@ __global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_split_half_vec_ke
     const float rrms_q = rsqrtf(sq_q * inv_d + epsilon);
     const float rrms_k = rsqrtf(sq_k * inv_d + epsilon);
 
-    // One float4 per pair: (f00, f01, f10, f11).
-    const float4* f = reinterpret_cast<const float4*>(
-        freqs + (fb == 1 ? 0 : b) * sf_b + (fd1 == 1 ? 0 : d1) * sf_d1 +
-        (fd2 == 1 ? 0 : d2) * sf_d2) + 4 * lane;
+    // One (f00, f01, f10, f11) group per pair. Float tables read a float4; the
+    // 16-bit tables read the same four values packed as bf16/half, which is what
+    // the callers that build the table in the model dtype hand over.
+    const char* fbase = reinterpret_cast<const char*>(freqs) +
+        static_cast<int64_t>(sizeof(FType)) *
+            ((fb == 1 ? 0 : b) * sf_b + (fd1 == 1 ? 0 : d1) * sf_d1 +
+             (fd2 == 1 ? 0 : d2) * sf_d2 + 16 * lane);
 
     float out_a[4], out_b[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float4 fr = f[j];
+        const float4 fr = load_freq4<FType>(fbase, j);
         const int ia = 4 * lane + j;
         const float na = round_to<T>(qa[j] * rrms_q * load_in(q_scale, ia, s_code));
         const float nb = round_to<T>(qb[j] * rrms_q * load_in(q_scale, ia + kHalf, s_code));
@@ -417,7 +444,7 @@ __global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_split_half_vec_ke
     if (has_k) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float4 fr = f[j];
+            const float4 fr = load_freq4<FType>(fbase, j);
             const int ia = 4 * lane + j;
             const float na = round_to<T>(ka[j] * rrms_k * load_in(k_scale, ia, s_code));
             const float nb = round_to<T>(kb[j] * rrms_k * load_in(k_scale, ia + kHalf, s_code));
@@ -465,7 +492,8 @@ extern "C" void launch_rms_rope_kernel(
     const auto aligned = [](const void* p, uintptr_t a) {
         return p == nullptr || reinterpret_cast<uintptr_t>(p) % a == 0;
     };
-    if ((x_code == 1 || x_code == 2) && f_code == 0 && split_half && rot == head_dim &&
+    if ((x_code == 1 || x_code == 2) && (f_code == 0 || f_code == 1 || f_code == 2) &&
+        split_half && rot == head_dim &&
         (head_dim == 64 || head_dim == 128 || head_dim == 256) && sx_d == 1 && so_d == 1 &&
         sf_d == 4 && sf_rot == 2 && sf_pair == 1 && stride_ok(batch, sx_b, 4) &&
         stride_ok(dim1, sx_d1, 4) && stride_ok(dim2, sx_d2, 4) && stride_ok(batch, so_b, 4) &&
@@ -473,7 +501,7 @@ extern "C" void launch_rms_rope_kernel(
         stride_ok(fd1, sf_d1, 4) && stride_ok(fd2, sf_d2, 4) && aligned(q, 8) && aligned(k, 8) &&
         aligned(q_out, 8) && aligned(k_out, 8) && aligned(freqs, 16)) {
 #define CK_RMS_ROPE_VEC(T, TPR)                                                                \
-    rms_rope_split_half_vec_kernel<T, TPR>                                                     \
+    rms_rope_split_half_vec_kernel<T, FTYPE_SEL, TPR>                                                     \
         <<<static_cast<unsigned int>((rows + kRmsRopeVecThreads / TPR - 1) /                   \
                                      (kRmsRopeVecThreads / TPR)),                              \
            kRmsRopeVecThreads, 0, stream>>>(                                                   \
@@ -488,10 +516,15 @@ extern "C" void launch_rms_rope_kernel(
     } else {                                                   \
         CK_RMS_ROPE_VEC(T, 32);                                \
     }
-        if (x_code == 1) {
-            CK_RMS_ROPE_VEC_HD(__half);
+        if (f_code == 0) {
+            using FTYPE_SEL = float;
+            if (x_code == 1) { CK_RMS_ROPE_VEC_HD(__half); } else { CK_RMS_ROPE_VEC_HD(__bf16); }
+        } else if (f_code == 1) {
+            using FTYPE_SEL = __half;
+            if (x_code == 1) { CK_RMS_ROPE_VEC_HD(__half); } else { CK_RMS_ROPE_VEC_HD(__bf16); }
         } else {
-            CK_RMS_ROPE_VEC_HD(__bf16);
+            using FTYPE_SEL = __bf16;
+            if (x_code == 1) { CK_RMS_ROPE_VEC_HD(__half); } else { CK_RMS_ROPE_VEC_HD(__bf16); }
         }
 #undef CK_RMS_ROPE_VEC_HD
 #undef CK_RMS_ROPE_VEC
