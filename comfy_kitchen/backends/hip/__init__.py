@@ -877,9 +877,21 @@ _HIP_FUSED_ACTS = (None, "none", "gelu_tanh", "swiglu", "situ")
 _INT8_TILED_A_ON_GFX12 = os.environ.get("COMFY_KITCHEN_INT8_TILED_A") == "1"
 
 
+def tiled_int8_allowed(device: torch.device) -> bool:
+    """Whether the tiled INT8 producer/GEMM pair may run on this device.
+
+    On gfx12 it is off by default: locally built extensions (clang 24) fault in
+    ``gemm_int8_big_tiled_kernel``, while the official wheel (clang 22) is fine.
+    ``COMFY_KITCHEN_INT8_TILED_A=1`` restores the upstream behaviour. The guard
+    also covers ``optimize_for_gemm`` so a resident-weight caller cannot bypass
+    it and hand a tiled weight to the row-major path.
+    """
+    return _INT8_TILED_A_ON_GFX12 or _gfx_arch(device) not in _ARCH_WMMA_GFX12
+
+
 def _use_tiled_int8(m: int, n: int, k: int, device: torch.device) -> bool:
     # Keep the small-M GEMV and the narrow/partial-K row-major tiles.
-    if not _INT8_TILED_A_ON_GFX12 and _gfx_arch(device) in _ARCH_WMMA_GFX12:
+    if not tiled_int8_allowed(device):
         return False
     return m > 8 and n > 64 and k > 0 and k % 128 == 0 and _has_nonduplicated_wmma(device)
 
