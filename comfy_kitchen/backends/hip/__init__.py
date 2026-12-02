@@ -871,27 +871,38 @@ def fp16_linear(
 _HIP_FUSED_ACTS = (None, "none", "gelu_tanh", "swiglu", "situ")
 
 
-# gfx12 keeps the row-major route, whose 128x256 BKB=128 INT8 tile is faster than
-# the tiled-A producer/GEMM pair at model-sized shapes. gfx117 keeps tiled-A.
-# COMFY_KITCHEN_INT8_TILED_A=1 selects tiled-A on gfx12 as well.
-_INT8_TILED_A_ON_GFX12 = os.environ.get("COMFY_KITCHEN_INT8_TILED_A") == "1"
+# gfx12 keeps the row-major route for plain weights: measured on gfx1201 (RX 9070),
+# the 128x256 BKB=128 row-major tile beats the tiled-A producer/GEMM pair (big-tile
+# kernel) by 0.5-4.8% from M=512 to M=38339. Resident tiled weights still take the
+# tiled route when a caller asks for them (``optimize_for_gemm``).
+# COMFY_KITCHEN_INT8_TILED_A=1 forces tiled-A on gfx12 too; =0 disables the tiled
+# producer/GEMM entirely, including ``optimize_for_gemm``.
+_INT8_TILED_A_ENV = os.environ.get("COMFY_KITCHEN_INT8_TILED_A")
+_INT8_TILED_A_ON_GFX12 = _INT8_TILED_A_ENV == "1"
 
 
 def tiled_int8_allowed(device: torch.device) -> bool:
     """Whether the tiled INT8 producer/GEMM pair may run on this device.
 
-    On gfx12 it is off by default: locally built extensions (clang 24) fault in
-    ``gemm_int8_big_tiled_kernel``, while the official wheel (clang 22) is fine.
-    ``COMFY_KITCHEN_INT8_TILED_A=1`` restores the upstream behaviour. The guard
-    also covers ``optimize_for_gemm`` so a resident-weight caller cannot bypass
-    it and hand a tiled weight to the row-major path.
+    gfx12 used to be excluded because locally built extensions (clang 24) faulted
+    in ``gemm_int8_big_tiled_kernel``: the inline-asm staging let the compiler copy
+    the loaded registers into the loop's staging registers ahead of
+    ``s_wait_loadcnt``, so an LDS tile could hold an older K-block. That race is
+    fixed upstream (fork commit "HIP: let the compiler track the big-tile INT8 GEMM
+    staging loads"), and the tiled path is bit-exact here, so gfx12 is admitted
+    again. Set ``COMFY_KITCHEN_INT8_TILED_A=0`` for a build that still faults.
     """
-    return _INT8_TILED_A_ON_GFX12 or _gfx_arch(device) not in _ARCH_WMMA_GFX12
+    if _INT8_TILED_A_ENV == "0":
+        return False
+    return True
 
 
 def _use_tiled_int8(m: int, n: int, k: int, device: torch.device) -> bool:
-    # Keep the small-M GEMV and the narrow/partial-K row-major tiles.
-    if not tiled_int8_allowed(device):
+    # Keep the small-M GEMV and the narrow/partial-K row-major tiles, and keep gfx12
+    # on the faster row-major tile unless the caller opted into tiled-A.
+    if _INT8_TILED_A_ENV == "0":
+        return False
+    if not _INT8_TILED_A_ON_GFX12 and _gfx_arch(device) in _ARCH_WMMA_GFX12:
         return False
     return m > 8 and n > 64 and k > 0 and k % 128 == 0 and _has_nonduplicated_wmma(device)
 
