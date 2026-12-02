@@ -952,16 +952,20 @@ def _served_fp16_linear(hip, monkeypatch):
     return served
 
 
-# The kernel serves deep K only (the envelope comment in gemm_fp16.hip); these
-# shapes cover the tile paths it reaches and a shape it declines.
+# The kernel serves deep K from M=2048 (the envelope comment in gemm_fp16.hip),
+# the decode GEMV up to M=4, and declines the rest: 4 < M < 2048 is where the
+# 64-wide tile is at best level with the vendor GEMM, and shallow K or N not
+# divisible by 8 is out too.
 @needs_wmma
 @pytest.mark.parametrize(
     ("m", "n", "k", "served"),
     [
-        (1797, 2048, 8192, True),
-        (512, 512, 8192, True),
-        (37, 264, 6144, True),
-        (1797, 6144, 2048, False),
+        (2048, 2048, 8192, True),   # tiled path
+        (4, 256, 8192, True),       # decode GEMV
+        (1797, 2048, 8192, False),  # 4 < M < 2048: declined to the vendor GEMM
+        (512, 512, 8192, False),
+        (37, 264, 6144, False),
+        (1797, 6144, 2048, False),  # shallow K
     ],
 )
 @pytest.mark.parametrize("with_bias", [True, False])
