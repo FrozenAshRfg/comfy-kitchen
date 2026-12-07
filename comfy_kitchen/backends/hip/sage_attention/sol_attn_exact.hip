@@ -42,8 +42,10 @@ constexpr int kStrideV = BK + kLdsPad;
 
 // qi:  [B,T,H,D] int8                  qs:  [B,T,H] f32
 // ki:  [B*H,Tp,D] int8                 ksb: [B*H,Tp] float2 = (ks, bias)
-// vT:  [B*H,D,Tp] int8 (transposed)    vsc: [B*H,D] f32
-template <typename TOut>
+// vT:  [B*H][block][D][64] int8 (vt_at)    vsc: [B*H,D] f32
+// ORDERED (carriers in a row order: q rows and output through it, the summary tail's
+// tiles) is its own instantiation, so the raster paths carry none of it.
+template <typename TOut, bool ORDERED>
 __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     const int8_t* __restrict__ qi, const float* __restrict__ qs, const int8_t* __restrict__ ki,
     const float2* __restrict__ ksb, const int8_t* __restrict__ vT, const float* __restrict__ vsc,
@@ -52,7 +54,15 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     const float* __restrict__ l_part,
     const int8_t* __restrict__ vRow,  // [B*H, Tp, D] int8, row-major (gathered token tiles)
     const uint32_t* __restrict__ tok_idx, const int32_t* __restrict__ tok_cnt, int n_tok,
-    TOut* __restrict__ out, int T, int Tp, int H, int NTB, float scale_log2) {
+    TOut* __restrict__ out, int T, int Tp, int H, int NTB, float scale_log2,
+    const int32_t* __restrict__ ord,    // ORDERED: [B*H, T] row order of the carriers
+    const int32_t* __restrict__ q_ord,  // ORDERED: ord when the q carriers are in source row order
+    // summary tail (all null without it)
+    const int8_t* __restrict__ sum_k,       // [B*H,NPAD,D] int8 summary keys
+    const float2* __restrict__ sum_sb,      // [B*H,NPAD] (ks, log2 mass)
+    const int8_t* __restrict__ sum_vT,      // [B*H,D,NPAD] int8 summary V
+    const uint32_t* __restrict__ sum_bits,  // [B*H,NQ,ceil(NTB/32)] unrouted blocks per query block
+    int NPAD) {
     __shared__ __attribute__((aligned(16))) int8_t sK[BK * kStrideK];
     __shared__ __attribute__((aligned(16))) int8_t sVt[HD * kStrideV];
     __shared__ float2 sKsb[BK];
@@ -69,7 +79,8 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     const int64_t kd_base = static_cast<int64_t>(bh) * Tp * HD;
 
     const int q_row = q_block * BQ + wave * 16 + r;
-    const int q_clamped = imin(q_row, T - 1);
+    int q_clamped = imin(q_row, T - 1);
+    if (ORDERED && q_ord) q_clamped = q_ord[static_cast<int64_t>(bh) * T + q_clamped];
 
     typename MmaInt8::Frag q_frag[DT];
     {
@@ -171,7 +182,7 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
         for (int idx = tid; idx < HD * (BK / 8); idx += kThreads) {
             const int c = idx / (BK / 8), part = (idx % (BK / 8)) * 8;
             *reinterpret_cast<uint2*>(sVt + c * kStrideV + part) = *reinterpret_cast<const uint2*>(
-                vT + vT_base + static_cast<int64_t>(c) * Tp + k0 + part);
+                vT + vT_base + vt_at(my_idx[kb], c) + part);
         }
         for (int idx = tid; idx < BK; idx += kThreads) sKsb[idx] = ksb[kp_base + k0 + idx];
         __syncthreads();
@@ -218,261 +229,46 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
         }
     }
 
+    // summary tiles: 64 key blocks per tile, each one virtual key whose bias carries the
+    // block's mass, scored by every row with its own query
+    if (ORDERED && sum_bits) {
+        const uint32_t* my_bits = sum_bits + qb_s * ((NTB + 31) >> 5);
+        for (int base = 0; base < NTB; base += BK) {
+            const uint32_t w0 = my_bits[base >> 5];
+            const uint32_t w1 = base + 32 < NTB ? my_bits[(base >> 5) + 1] : 0u;
+            if (!(w0 | w1)) continue;   // nothing of this group is in the tail (uniform)
+            __syncthreads();
+            for (int idx = tid; idx < BK * (HD / 8); idx += kThreads) {
+                const int p = idx / (HD / 8), c8 = (idx % (HD / 8)) * 8;
+                *reinterpret_cast<uint2*>(sK + p * kStrideK + c8) = *reinterpret_cast<const uint2*>(
+                    sum_k + (static_cast<int64_t>(bh) * NPAD + base + p) * HD + c8);
+            }
+            for (int idx = tid; idx < HD * (BK / 8); idx += kThreads) {
+                const int c = idx / (BK / 8), part = (idx % (BK / 8)) * 8;
+                *reinterpret_cast<uint2*>(sVt + c * kStrideV + part) = *reinterpret_cast<const uint2*>(
+                    sum_vT + (static_cast<int64_t>(bh) * HD + c) * NPAD + base + part);
+            }
+            for (int idx = tid; idx < BK; idx += kThreads) {
+                sKsb[idx] = (((idx < 32 ? w0 : w1) >> (idx & 31)) & 1u)
+                                ? sum_sb[static_cast<int64_t>(bh) * NPAD + base + idx]
+                                : make_float2(0.f, kNeg);
+            }
+            __syncthreads();
+            compute_tile();
+        }
+    }
+
     if (q_row >= T) return;
     // l is zero only when a row got no mass from either branch; zeros are right there
     const float inv = 1.f / fmaxf(l_r, 1e-30f);
-    TOut* orow = out + bh_base + static_cast<int64_t>(q_row) * H * HD;
+    const int o_row = ORDERED ? ord[static_cast<int64_t>(bh) * T + q_row] : q_row;
+    TOut* orow = out + bh_base + static_cast<int64_t>(o_row) * H * HD;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
         float vals[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             vals[e] = o_acc[nt][e] * inv * vsc[vsc_base + nt * 16 + acc_row(lane, e)];
-        }
-        store_o_tile<TOut>(orow, nt * 16, vals, lane);
-    }
-}
-
-
-// Pair adjacent 64Q query blocks in one 256-thread CTA.
-// The two exact route lists are ascending, so a two-pointer union preserves each
-// query block's original key-block order.  When both lists contain the same key
-// block, K / V^T / KSB are staged once and both 128-thread cohorts consume it.
-constexpr int kPairThreads = kThreads * 2;
-
-template <typename TOut>
-__global__ void sol_exact_pair128_kernel(
-    const int8_t* __restrict__ qi, const float* __restrict__ qs, const int8_t* __restrict__ ki,
-    const float2* __restrict__ ksb, const int8_t* __restrict__ vT, const float* __restrict__ vsc,
-    const uint16_t* __restrict__ blk_idx, const int32_t* __restrict__ blk_cnt,
-    const __bf16* __restrict__ o_part, const float* __restrict__ m_part,
-    const float* __restrict__ l_part, TOut* __restrict__ out,
-    int T, int Tp, int H, int NQ, int NTB, float scale_log2) {
-    __shared__ __attribute__((aligned(16))) int8_t sK[BK * kStrideK];
-    __shared__ __attribute__((aligned(16))) int8_t sVt[HD * kStrideV];
-    __shared__ float2 sKsb[BK];
-
-    // Merge state is shared so it does not extend every lane's already-large
-    // register live range.  thread 0 advances the two sorted exact lists.
-    __shared__ int sIa, sIb, sNA, sNB;
-    __shared__ int sNext, sUseMask, sDone;
-
-    const int tid = threadIdx.x;
-    const int cohort = tid / kThreads;          // 0 or 1
-    const int ltid = tid - cohort * kThreads;   // 0..127
-    const int wave = ltid >> 5, lane = ltid & 31;
-    const int r = frag_row(lane);
-
-    const int pair_block = blockIdx.x;
-    const int q_block_raw = pair_block * 2 + cohort;
-    const bool q_block_live = q_block_raw < NQ;
-    const int q_block = q_block_live ? q_block_raw : (NQ - 1);
-
-    const int bh = blockIdx.y;
-    const int batch = bh / H, head = bh % H;
-    const int64_t bh_base =
-        static_cast<int64_t>(batch) * T * H * HD + static_cast<int64_t>(head) * HD;
-    const int64_t bh_s = static_cast<int64_t>(batch) * T * H + head;
-    const int64_t vT_base = static_cast<int64_t>(bh) * HD * Tp;
-    const int64_t vsc_base = static_cast<int64_t>(bh) * HD;
-    const int64_t kp_base = static_cast<int64_t>(bh) * Tp;
-    const int64_t kd_base = static_cast<int64_t>(bh) * Tp * HD;
-
-    const int q_row = q_block * BQ + wave * 16 + r;
-    const int q_clamped = imin(q_row, T - 1);
-
-    typename MmaInt8::Frag q_frag[DT];
-    {
-        const int8_t* qrow = qi + bh_base + static_cast<int64_t>(q_clamped) * H * HD;
-#pragma unroll
-        for (int dt = 0; dt < DT; ++dt)
-            q_frag[dt] = MmaInt8::load_aligned(qrow, 0, dt * 16, 0, lane);
-    }
-    const float qsc = qs[bh_s + static_cast<int64_t>(q_clamped) * H] * scale_log2;
-
-    const size_t qb_s = static_cast<size_t>(bh) * NQ + q_block;
-
-    float o_acc[NT][8];
-    {
-        const __bf16* orow = o_part + qb_s * HD;
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
-            load_o_tile<__bf16>(orow, nt * 16, o_acc[nt], lane);
-    }
-    float m_r = m_part[qb_s], l_r = l_part[qb_s], c_r = m_r;
-
-    auto compute_tile = [&]() {
-        typename MmaInt8::Acc s_acc[KT];
-#pragma unroll
-        for (int kt = 0; kt < KT; ++kt) {
-            s_acc[kt] = MmaInt8::zero();
-#pragma unroll
-            for (int dt = 0; dt < DT; ++dt) {
-                s_acc[kt] = MmaInt8::mma(
-                    MmaInt8::load_aligned(sK, kt * 16 + r, dt * 16, kStrideK, lane),
-                    q_frag[dt], s_acc[kt]);
-            }
-        }
-
-        float p_val[KT][8];
-        float bmax = m_r - 20.f;
-#pragma unroll
-        for (int kt = 0; kt < KT; ++kt) {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const float2 kb2 = sKsb[kt * 16 + acc_row(lane, e)];
-                const float sv =
-                    fmaf(static_cast<float>(s_acc[kt][e]), qsc * kb2.x, kb2.y);
-                p_val[kt][e] = sv;
-                bmax = fmaxf(bmax, sv);
-            }
-        }
-        bmax = fmaxf(bmax, swap_half_wave(bmax));
-        const float alpha = exp2f(c_r - bmax);
-        c_r = bmax;
-        m_r = fmaxf(m_r, bmax);
-
-        const float m_off = bmax - kProbU8Offset;
-        typename MmaInt8::Frag p_frag[KT];
-        uint32_t li = 0u;
-#pragma unroll
-        for (int kt = 0; kt < KT; ++kt) {
-            uint32_t packed[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                packed[e] = prob_to_u8(exp2f(p_val[kt][e] - m_off));
-                li += packed[e];
-            }
-            p_frag[kt] = pack_prob_frag(packed, lane);
-        }
-        li += swap_half_wave_b32(li);
-        l_r = fmaf(l_r, alpha, static_cast<float>(li));
-
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            typename MmaInt8::Acc partial = MmaInt8::zero();
-#pragma unroll
-            for (int kt = 0; kt < KT; ++kt) {
-                partial = MmaInt8::mma_ub(
-                    MmaInt8::load_aligned(sVt, nt * 16 + r, kt * 16, kStrideV, lane),
-                    p_frag[kt], partial);
-            }
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                o_acc[nt][e] =
-                    fmaf(o_acc[nt][e], alpha, static_cast<float>(partial[e]));
-            }
-        }
-    };
-
-    const int q0 = pair_block * 2;
-    const int q1 = q0 + 1;
-    const size_t row0 = static_cast<size_t>(bh) * NQ + q0;
-    const size_t row1 = static_cast<size_t>(bh) * NQ + (q1 < NQ ? q1 : q0);
-
-    if (tid == 0) {
-        sIa = 0;
-        sIb = 0;
-        sNA = blk_cnt[row0];
-        sNB = q1 < NQ ? blk_cnt[row1] : 0;
-
-        const int sentinel = NTB + 1;
-        const int a = sNA > 0 ? static_cast<int>(blk_idx[row0 * NTB]) : sentinel;
-        const int b = sNB > 0 ? static_cast<int>(blk_idx[row1 * NTB]) : sentinel;
-        const int next = imin(a, b);
-
-        sDone = next == sentinel;
-        sNext = next;
-        sUseMask = (a == next ? 1 : 0) | (b == next ? 2 : 0);
-    }
-    __syncthreads();
-
-    while (!sDone) {
-        const int kblock = sNext;
-        const int use_mask = sUseMask;
-        const int64_t k0 = static_cast<int64_t>(kblock) * BK;
-
-        // All 256 threads cooperate on one K/V/KSB stage.
-        // One 32-byte K chunk per thread: two 16-byte global loads, split into
-        // 8-byte LDS stores to preserve the padded gfx12 LDS row layout.
-        for (int idx = tid; idx < BK * (HD / 32); idx += kPairThreads) {
-            const int p = idx / (HD / 32), part = (idx % (HD / 32)) * 32;
-            const int8_t* src = ki + kd_base + (k0 + p) * HD + part;
-            int8_t* dst = sK + p * kStrideK + part;
-
-            const uint4 a = *reinterpret_cast<const uint4*>(src);
-            uint2 a0; a0.x = a.x; a0.y = a.y;
-            uint2 a1; a1.x = a.z; a1.y = a.w;
-            *reinterpret_cast<uint2*>(dst + 0) = a0;
-            *reinterpret_cast<uint2*>(dst + 8) = a1;
-
-            const uint4 b = *reinterpret_cast<const uint4*>(src + 16);
-            uint2 b0; b0.x = b.x; b0.y = b.y;
-            uint2 b1; b1.x = b.z; b1.y = b.w;
-            *reinterpret_cast<uint2*>(dst + 16) = b0;
-            *reinterpret_cast<uint2*>(dst + 24) = b1;
-        }
-        // Same 32-byte/thread staging for V^T.
-        for (int idx = tid; idx < HD * (BK / 32); idx += kPairThreads) {
-            const int c = idx / (BK / 32), part = (idx % (BK / 32)) * 32;
-            const int8_t* src =
-                vT + vT_base + static_cast<int64_t>(c) * Tp + k0 + part;
-            int8_t* dst = sVt + c * kStrideV + part;
-
-            const uint4 a = *reinterpret_cast<const uint4*>(src);
-            uint2 a0; a0.x = a.x; a0.y = a.y;
-            uint2 a1; a1.x = a.z; a1.y = a.w;
-            *reinterpret_cast<uint2*>(dst + 0) = a0;
-            *reinterpret_cast<uint2*>(dst + 8) = a1;
-
-            const uint4 b = *reinterpret_cast<const uint4*>(src + 16);
-            uint2 b0; b0.x = b.x; b0.y = b.y;
-            uint2 b1; b1.x = b.z; b1.y = b.w;
-            *reinterpret_cast<uint2*>(dst + 16) = b0;
-            *reinterpret_cast<uint2*>(dst + 24) = b1;
-        }
-        for (int idx = tid; idx < BK; idx += kPairThreads)
-            sKsb[idx] = ksb[kp_base + k0 + idx];
-
-        __syncthreads();
-
-        const bool consume =
-            q_block_live && ((cohort == 0 && (use_mask & 1)) ||
-                             (cohort == 1 && (use_mask & 2)));
-        if (consume) compute_tile();
-
-        // thread 0 can compute the next list item after its own compute.  The
-        // barrier below both waits for the other cohort and publishes metadata
-        // before any thread overwrites the shared K/V tile.
-        if (tid == 0) {
-            if (use_mask & 1) ++sIa;
-            if (use_mask & 2) ++sIb;
-
-            const int sentinel = NTB + 1;
-            const int a =
-                sIa < sNA ? static_cast<int>(blk_idx[row0 * NTB + sIa]) : sentinel;
-            const int b =
-                sIb < sNB ? static_cast<int>(blk_idx[row1 * NTB + sIb]) : sentinel;
-            const int next = imin(a, b);
-
-            sDone = next == sentinel;
-            sNext = next;
-            sUseMask = (a == next ? 1 : 0) | (b == next ? 2 : 0);
-        }
-        __syncthreads();
-    }
-
-    if (!q_block_live || q_row >= T) return;
-
-    const float inv = 1.f / fmaxf(l_r, 1e-30f);
-    TOut* orow = out + bh_base + static_cast<int64_t>(q_row) * H * HD;
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        float vals[8];
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            vals[e] =
-                o_acc[nt][e] * inv * vsc[vsc_base + nt * 16 + acc_row(lane, e)];
         }
         store_o_tile<TOut>(orow, nt * 16, vals, lane);
     }
@@ -488,30 +284,12 @@ void launch_sol_exact(const void* qi, const void* qs, const void* ki, const void
                       const void* o_part, const void* m_part, const void* l_part,
                       const void* vRow, const void* tok_idx, const void* tok_cnt, int n_tok,
                       void* out, int B, int T, int Tp, int H, int NQ, int NTB, float scale_log2,
-                      int elem, hipStream_t stream) {
-    if (n_tok == 0) {
-        dim3 grid((NQ + 1) / 2, B * H);
-#define SOLX_PAIR_LAUNCH(TOut)                                                              \
-        sol_exact_pair128_kernel<TOut><<<grid, kPairThreads, 0, stream>>>(                  \
-            static_cast<const int8_t*>(qi), static_cast<const float*>(qs),                  \
-            static_cast<const int8_t*>(ki), static_cast<const float2*>(ksb),                \
-            static_cast<const int8_t*>(vT), static_cast<const float*>(vsc),                 \
-            static_cast<const uint16_t*>(blk_idx), static_cast<const int32_t*>(blk_cnt),    \
-            static_cast<const __bf16*>(o_part), static_cast<const float*>(m_part),          \
-            static_cast<const float*>(l_part), static_cast<TOut*>(out),                    \
-            T, Tp, H, NQ, NTB, scale_log2)
-        if (elem == kSolFp16) {
-            SOLX_PAIR_LAUNCH(_Float16);
-        } else {
-            SOLX_PAIR_LAUNCH(__bf16);
-        }
-#undef SOLX_PAIR_LAUNCH
-        return;
-    }
-
+                      int elem, hipStream_t stream, const void* ord, const void* q_ord,
+                      const void* sum_k, const void* sum_sb, const void* sum_vT,
+                      const void* sum_bits, int NPAD) {
     dim3 grid(NQ, B * H);
-#define SOLX_LAUNCH(TOut)                                                                    \
-    sol_exact_kernel<TOut><<<grid, kThreads, 0, stream>>>(                                   \
+#define SOLX_LAUNCH(TOut, ORD)                                                               \
+    sol_exact_kernel<TOut, ORD><<<grid, kThreads, 0, stream>>>(                              \
         static_cast<const int8_t*>(qi), static_cast<const float*>(qs),                       \
         static_cast<const int8_t*>(ki), static_cast<const float2*>(ksb),                     \
         static_cast<const int8_t*>(vT), static_cast<const float*>(vsc),                      \
@@ -519,11 +297,20 @@ void launch_sol_exact(const void* qi, const void* qs, const void* ki, const void
         static_cast<const __bf16*>(o_part), static_cast<const float*>(m_part),               \
         static_cast<const float*>(l_part), static_cast<const int8_t*>(vRow),                 \
         static_cast<const uint32_t*>(tok_idx), static_cast<const int32_t*>(tok_cnt), n_tok,  \
-        static_cast<TOut*>(out), T, Tp, H, NTB, scale_log2)
-    if (elem == kSolFp16) {
-        SOLX_LAUNCH(_Float16);
+        static_cast<TOut*>(out), T, Tp, H, NTB, scale_log2,                                  \
+        static_cast<const int32_t*>(ord), static_cast<const int32_t*>(q_ord),                \
+        static_cast<const int8_t*>(sum_k), static_cast<const float2*>(sum_sb),               \
+        static_cast<const int8_t*>(sum_vT), static_cast<const uint32_t*>(sum_bits), NPAD)
+    if (ord) {
+        if (elem == kSolFp16) {
+            SOLX_LAUNCH(_Float16, true);
+        } else {
+            SOLX_LAUNCH(__bf16, true);
+        }
+    } else if (elem == kSolFp16) {
+        SOLX_LAUNCH(_Float16, false);
     } else {
-        SOLX_LAUNCH(__bf16);
+        SOLX_LAUNCH(__bf16, false);
     }
 #undef SOLX_LAUNCH
 }
