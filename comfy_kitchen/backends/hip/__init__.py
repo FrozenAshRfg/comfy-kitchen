@@ -4476,12 +4476,17 @@ def _sage_use_fp8pv(
     """gfx12 has FP8 WMMA with an FP32 accumulator, which the INT8 PV product
     lacks. The kernel covers head_dim 128 without a mask; the maximum is taken
     before scaling, so the softmax scale must be positive."""
-    return (
+    if not (
         attn_mask is None
         and q.shape[-1] == 128
         and attention_scale > 0
         and _gfx_arch(q.device) in _ARCH_WMMA_GFX12
-    )
+    ):
+        return False
+    # The e4m3 buffer comes from this branch's fused V quantizer, which needs its
+    # prefill shape (one block per (b, h) and 16-byte aligned rows). Shapes outside
+    # it keep the INT8 route rather than failing the launch.
+    return q.shape[0] * q.shape[1] >= 28 and (q.shape[1] * 128) % 16 == 0
 
 
 def sage_int8_sdpa(
