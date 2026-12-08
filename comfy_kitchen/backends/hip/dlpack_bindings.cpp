@@ -2218,9 +2218,13 @@ void sage_sdpa_fp8pv(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndar
                   /*dense_mask=*/nullptr, /*fp8_v=*/true);
     check_hip_launch();
     sage_check_output(o, batch, q_heads, qo_len, head_dim, output_dtype_code, kFn);
+    // The packed V buffer is [B * H * D, padded_k]; take its width instead of
+    // re-deriving it with this file's kSageCtaK, because the dispatcher can ask
+    // for a wider CTA_K (128 at D128 unmasked) than that constant.
+    const int padded_k = static_cast<int>(v_int8.shape(1));
     launch_sage_fp8pv_attn(q_int8.data(), k_int8.data(), v_int8.data(), o.data(), q_scale.data(),
                            k_scale.data(), v_scale.data(), batch, qo_len, kv_len,
-                           sage_padded_q(qo_len), sage_padded_k(kv_len, kSageCtaK), q_heads,
+                           sage_padded_q(qo_len), padded_k, q_heads,
                            kv_heads, sm_scale, output_dtype_code, stream);
     check_hip_launch();
 }
@@ -2244,9 +2248,10 @@ void sage_sdpa_prequantized_fp8pv(nb::ndarray<> q_int8, nb::ndarray<> k_int8,
         throw std::runtime_error(std::string(kFn) + ": head_dim must be 128");
     }
     sage_check_output(o, batch, q_heads, qo_len, head_dim, output_dtype_code, kFn);
+    const int padded_k = static_cast<int>(v_fp8.shape(1));
     launch_sage_fp8pv_attn(q_int8.data(), k_int8.data(), v_fp8.data(), o.data(), q_scale.data(),
                            k_scale.data(), v_scale.data(), batch, qo_len, kv_len,
-                           sage_padded_q(qo_len), sage_padded_k(kv_len, kSageCtaK), q_heads,
+                           sage_padded_q(qo_len), padded_k, q_heads,
                            kv_heads, sm_scale, output_dtype_code,
                            reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
