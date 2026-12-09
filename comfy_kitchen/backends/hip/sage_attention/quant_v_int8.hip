@@ -29,6 +29,14 @@
 #include "sage_common.h"
 
 namespace comfy::hip_backend::sage {
+
+constexpr float kE4M3Max = 448.0f;
+
+// e4m3 rounding through the native converter; the low byte carries the result.
+__forceinline__ __device__ int8_t float_to_e4m3(float x) {
+    return static_cast<int8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(x, 0.0f, 0u, false));
+}
+
 namespace {
 
 constexpr int kDTile = 8;
@@ -214,7 +222,7 @@ constexpr int kFusedLdsStride = (kFusedTileK + 16 + 15) / 16 * 16;
 // the eight-channel form keeps D / 8 times as many blocks to spread over.
 constexpr int kFusedMinBlocks = 28;
 
-template <typename T, int kCh>
+template <typename T, int kCh, bool Fp8 = false>
 __global__ __launch_bounds__(kFusedThreads) void quant_v_fused_kernel(
     const T* __restrict__ v, int8_t* __restrict__ out, float* __restrict__ scale_out, int N,
     int padded_N, int H, int64_t stride_b, int64_t stride_h, int64_t stride_n) {
@@ -267,7 +275,7 @@ __global__ __launch_bounds__(kFusedThreads) void quant_v_fused_kernel(
         float val = 0.0f;
 #pragma unroll
         for (int r = 0; r < kRowsPerIter; ++r) val = fmaxf(val, scratch.partial[r][threadIdx.x]);
-        const float sc = fmaxf(val * (1.0f / kInt8Max), 1e-12f);
+        const float sc = fmaxf(val * (1.0f / (Fp8 ? kE4M3Max : kInt8Max)), 1e-12f);
         scale_out[static_cast<int64_t>(bh) * kCh + threadIdx.x] = sc;
         inv_scale_shared[threadIdx.x] = 1.0f / sc;
     }
@@ -290,7 +298,8 @@ __global__ __launch_bounds__(kFusedThreads) void quant_v_fused_kernel(
                 load8<T>(base + static_cast<int64_t>(kt + r) * stride_n, t);
 #pragma unroll
                 for (int i = 0; i < kDTile; ++i)
-                    scratch.tile[c0 + i][r] = float_to_int8_rn(t[i] * inv[i]);
+                    scratch.tile[c0 + i][r] =
+                        Fp8 ? float_to_e4m3(t[i] * inv[i]) : float_to_int8_rn(t[i] * inv[i]);
             } else {
 #pragma unroll
                 for (int i = 0; i < kDTile; ++i) scratch.tile[c0 + i][r] = 0;
@@ -322,7 +331,7 @@ __global__ __launch_bounds__(kFusedThreads) void quant_v_fused_kernel(
 
 // Returns false when the fused shape does not apply and the caller has to use
 // quant_v_int8_kernel.
-template <typename T>
+template <typename T, bool Fp8 = false>
 bool launch_fused_typed(const void* v, void* out, void* scale, int B, int H, int N, int D,
                         int padded_N, int64_t stride_b, int64_t stride_h, int64_t stride_n,
                         hipStream_t stream) {
@@ -334,15 +343,15 @@ bool launch_fused_typed(const void* v, void* out, void* scale, int B, int H, int
     const int blocks = B * H;
     switch (D) {
         case 64:
-            quant_v_fused_kernel<T, 64><<<blocks, kFusedThreads, 0, stream>>>(
+            quant_v_fused_kernel<T, 64, Fp8><<<blocks, kFusedThreads, 0, stream>>>(
                 vv, oo, ss, N, padded_N, H, stride_b, stride_h, stride_n);
             return true;
         case 128:
-            quant_v_fused_kernel<T, 128><<<blocks, kFusedThreads, 0, stream>>>(
+            quant_v_fused_kernel<T, 128, Fp8><<<blocks, kFusedThreads, 0, stream>>>(
                 vv, oo, ss, N, padded_N, H, stride_b, stride_h, stride_n);
             return true;
         case 256:
-            quant_v_fused_kernel<T, 256><<<blocks, kFusedThreads, 0, stream>>>(
+            quant_v_fused_kernel<T, 256, Fp8><<<blocks, kFusedThreads, 0, stream>>>(
                 vv, oo, ss, N, padded_N, H, stride_b, stride_h, stride_n);
             return true;
         default:
@@ -382,6 +391,30 @@ void launch_typed(const void* v, void* out, void* scale, int B, int H, int N, in
 }  // namespace comfy::hip_backend::sage
 
 using namespace comfy::hip_backend::sage;
+
+// e4m3 V for the FP8 PV kernel: same buffer and layout, only the rounding and
+// the per-channel scale (absmax / 448) change. Only the fused prefill shape is
+// instantiated; the caller keeps V INT8 where that shape does not apply.
+extern "C" void launch_sage_quant_v_fp8(const void* v, void* out, void* scale, int B, int H,
+                                        int N, int D, int padded_N, int64_t stride_b,
+                                        int64_t stride_h, int64_t stride_n,
+                                        int input_dtype_code, hipStream_t stream) {
+    bool launched = false;
+    if (input_dtype_code == 2) {
+        launched = comfy::hip_backend::sage::launch_fused_typed<__bf16, true>(
+            v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n, stream);
+    } else if (input_dtype_code == 1) {
+        launched = comfy::hip_backend::sage::launch_fused_typed<__half, true>(
+            v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n, stream);
+    } else {
+        launched = comfy::hip_backend::sage::launch_fused_typed<float, true>(
+            v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n, stream);
+    }
+    if (!launched) {
+        throw std::runtime_error(
+            "sage fp8 attention: the e4m3 V quantizer needs the fused prefill shape");
+    }
+}
 
 extern "C" void launch_sage_quant_v_int8(const void* v, void* out, void* scale, int B, int H,
                                          int N, int D, int padded_N, int64_t stride_b,
